@@ -28,6 +28,8 @@ setup(
             'perception_fusion_node = disinfect_car.nodes.perception_fusion_node:main',
             'mission_fsm_node = disinfect_car.nodes.mission_fsm_node:main',
             'web_dashboard_node = disinfect_car.nodes.web_dashboard_node:main',
+            'debug_monitor_node = disinfect_car.nodes.debug_monitor_node:main',
+            'host_control_node = disinfect_car.nodes.host_control_node:main',
         ],
     },
 )

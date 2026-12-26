@@ -1,11 +1,12 @@
 """板块 D：中央有限状态机与执行控制节点（mission_fsm_node）。
 
+将消杀作业状态机耦合进核心控制节点，作为全车唯一运动决策与底层指令出口。
 严格抢占优先级：
-  P1 最高：FAULT_STOP（急停 / 丢线超时）      -> 红灯，锁死速度为 0
-  P2     ：DISINFECTING（校核消杀延时模拟）    -> 红灯，停车延时并加冷却锁
-  P3     ：OBS_SLOW / OBS_STOP（遇障减速待命） -> 黄灯，远距减速、近距停车
-  P4     ：LINE_FOLLOW / CROSS_PASS（循迹）    -> 绿灯，PD 差速跟线 / 路口直行
-  P5 终止：FINISHED（达标 + 识别异色终点牌）   -> 熄灭/提示音，平稳停车完工
+  P1 最高：FAULT_STOP（急停 / 丢线超时 / 传感器看门狗超时） -> 红灯，锁死速度为 0
+  P2     ：DISINFECTING（校核消杀延时模拟）                  -> 红灯，停车延时并加冷却锁
+  P3     ：OBS_SLOW / OBS_STOP / OBS_DETOUR（遇障响应）      -> 黄灯，远距减速、近距停车（可选麦轮绕障）
+  P4     ：LINE_FOLLOW / CROSS_PASS（循迹）                  -> 绿灯，PID 差速跟线 / 路口直行
+  P5 终止：FINISHED（达标 + 识别异色终点牌）                 -> 熄灭/提示音，平稳停车完工
 """
 
 import time
@@ -18,6 +19,8 @@ from std_msgs.msg import String
 
 from disinfect_car.topics import (
     CMD_ESTOP,
+    CMD_MANUAL_OFF,
+    CMD_MANUAL_ON,
     CMD_RESET,
     CMD_START,
     EVENT_DISINFECT_TARGET,
@@ -31,6 +34,8 @@ from disinfect_car.topics import (
     STATE_FINISHED,
     STATE_IDLE,
     STATE_LINE_FOLLOW,
+    STATE_MANUAL,
+    STATE_OBS_DETOUR,
     STATE_OBS_SLOW,
     STATE_OBS_STOP,
     TOPIC_CMD_VEL,
@@ -38,6 +43,7 @@ from disinfect_car.topics import (
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
     TOPIC_IR_LINE_STATE,
+    TOPIC_MANUAL_CMD,
     TOPIC_SET_BUZZER,
     TOPIC_SET_RGB,
     dumps_json,
@@ -57,7 +63,7 @@ except ImportError:
 
 
 class MissionFsmNode(Node):
-    """中央任务调度状态机节点。"""
+    """中央任务调度状态机与底盘执行控制节点（耦合消杀作业流程）。"""
 
     def __init__(self) -> None:
         super().__init__('mission_fsm_node')
@@ -66,17 +72,28 @@ class MissionFsmNode(Node):
         self.declare_parameter('slow_speed', 0.07)
         self.declare_parameter('cross_speed', 0.16)
         self.declare_parameter('kp', 0.85)
+        self.declare_parameter('ki', 0.0)
         self.declare_parameter('kd', 0.18)
         self.declare_parameter('max_angular_z', 1.2)
         self.declare_parameter('cross_pass_sec', 0.55)
         self.declare_parameter('lost_recover_sec', 1.5)
         self.declare_parameter('lost_recover_angular_z', 0.45)
+        self.declare_parameter('enable_watchdog', True)
+        self.declare_parameter('sensor_timeout_sec', 1.0)
         self.declare_parameter('marker_stop_dist_m', 0.45)
         self.declare_parameter('disinfect_duration_sec', 3.0)
         self.declare_parameter('disinfect_cooldown_sec', 3.0)
         self.declare_parameter('disinfect_goal', 3)
         self.declare_parameter('obs_slow_dist_m', 0.55)
         self.declare_parameter('obs_stop_dist_m', 0.30)
+        self.declare_parameter('enable_obstacle_detour', False)
+        self.declare_parameter('obs_detour_wait_sec', 2.5)
+        self.declare_parameter('obs_detour_lateral_speed', 0.12)
+        self.declare_parameter('obs_detour_duration_sec', 1.8)
+        self.declare_parameter('manual_cmd_timeout_sec', 0.6)
+        self.declare_parameter('manual_max_linear_x', 0.45)
+        self.declare_parameter('manual_max_linear_y', 0.35)
+        self.declare_parameter('manual_max_angular_z', 1.8)
         self.declare_parameter('control_rate_hz', 20.0)
         self.declare_parameter('auto_start', False)
         self.declare_parameter('rgb_indices', [0, 1])
@@ -85,27 +102,51 @@ class MissionFsmNode(Node):
         self.slow_speed = float(self.get_parameter('slow_speed').value)
         self.cross_speed = float(self.get_parameter('cross_speed').value)
         self.kp = float(self.get_parameter('kp').value)
+        self.ki = float(self.get_parameter('ki').value)
         self.kd = float(self.get_parameter('kd').value)
         self.max_wz = float(self.get_parameter('max_angular_z').value)
         self.cross_pass_sec = float(self.get_parameter('cross_pass_sec').value)
         self.lost_recover_sec = float(self.get_parameter('lost_recover_sec').value)
         self.lost_recover_wz = float(self.get_parameter('lost_recover_angular_z').value)
+        self.enable_watchdog = bool(self.get_parameter('enable_watchdog').value)
+        self.sensor_timeout = float(self.get_parameter('sensor_timeout_sec').value)
         self.marker_stop_dist = float(self.get_parameter('marker_stop_dist_m').value)
         self.disinfect_sec = float(self.get_parameter('disinfect_duration_sec').value)
         self.cooldown_sec = float(self.get_parameter('disinfect_cooldown_sec').value)
         self.disinfect_goal = int(self.get_parameter('disinfect_goal').value)
         self.obs_slow_dist = float(self.get_parameter('obs_slow_dist_m').value)
         self.obs_stop_dist = float(self.get_parameter('obs_stop_dist_m').value)
+        self.enable_detour = bool(self.get_parameter('enable_obstacle_detour').value)
+        self.detour_wait_sec = float(self.get_parameter('obs_detour_wait_sec').value)
+        self.detour_vy = float(self.get_parameter('obs_detour_lateral_speed').value)
+        self.detour_dur_sec = float(self.get_parameter('obs_detour_duration_sec').value)
+        self.manual_timeout = float(self.get_parameter('manual_cmd_timeout_sec').value)
+        self.manual_max_vx = float(self.get_parameter('manual_max_linear_x').value)
+        self.manual_max_vy = float(self.get_parameter('manual_max_linear_y').value)
+        self.manual_max_wz = float(self.get_parameter('manual_max_angular_z').value)
         self.rgb_indices: List[int] = list(self.get_parameter('rgb_indices').value)
 
         auto_start = bool(self.get_parameter('auto_start').value)
         self.state = STATE_LINE_FOLLOW if auto_start else STATE_IDLE
         self.led_color = 'GREEN' if auto_start else 'OFF'
         self._last_led_sent = ''
+        self.fault_reason = ''
 
         self.ir_data: Dict = {'bits': '0110', 'err': 0.0, 'is_cross': False, 'is_lost': False}
-        self.fusion_data: Dict = {'event_type': EVENT_NONE, 'dist_m': 9.99, 'verified': False}
+        self.fusion_data: Dict = {
+            'event_type': EVENT_NONE,
+            'dist_m': 9.99,
+            'verified': False,
+            'left_min_dist_m': 9.99,
+            'right_min_dist_m': 9.99,
+        }
+        self._last_ir_rx = 0.0
+        self._last_fusion_rx = 0.0
+        self._manual_vel = (0.0, 0.0, 0.0)
+        self._last_manual_rx = 0.0
+
         self._last_err = 0.0
+        self._err_integral = 0.0
         self._last_dir = 1.0  # 丢线回正记忆方向
 
         self.disinfect_done = 0
@@ -114,6 +155,9 @@ class MissionFsmNode(Node):
         self._lost_since = 0.0
         self._disinfect_until = 0.0
         self._cooldown_until = 0.0
+        self._obs_stop_since = 0.0
+        self._detour_until = 0.0
+        self._detour_dir = 1.0  # +1 左移, -1 右移
 
         self.cmd_vel_pub = self.create_publisher(Twist, TOPIC_CMD_VEL, 10)
         self.state_pub = self.create_publisher(String, TOPIC_FSM_STATE, 10)
@@ -123,9 +167,11 @@ class MissionFsmNode(Node):
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._on_ir, 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._on_fusion, 10)
         self.create_subscription(String, TOPIC_FSM_CMD, self._on_cmd, 10)
+        self.create_subscription(String, TOPIC_MANUAL_CMD, self._on_manual_cmd, 10)
 
         rate = max(1.0, float(self.get_parameter('control_rate_hz').value))
-        self.timer = self.create_timer(1.0 / rate, self._tick)
+        self.dt = 1.0 / rate
+        self.timer = self.create_timer(self.dt, self._tick)
 
         mode_hint = '实车 RRC 消息已启用' if HAS_RRC_MSGS else '离线模式（无 ros_robot_controller_msgs）'
         self.get_logger().info(f'mission_fsm_node 已启动 | init={self.state} | {mode_hint}')
@@ -134,33 +180,80 @@ class MissionFsmNode(Node):
         data = loads_json(msg.data)
         if data:
             self.ir_data = data
+            self._last_ir_rx = time.time()
 
     def _on_fusion(self, msg: String) -> None:
         data = loads_json(msg.data)
         if data:
             self.fusion_data = data
+            self._last_fusion_rx = time.time()
 
     def _on_cmd(self, msg: String) -> None:
         data = loads_json(msg.data)
         cmd = str(data.get('cmd', '')).upper()
         if cmd == CMD_ESTOP:
             self._estop_latched = True
+            self.fault_reason = 'ESTOP'
             self.state = STATE_FAULT_STOP
             self._beep(1800, 0.2, 0.1, 2)
             self.get_logger().warn('收到急停指令 ESTOP，进入 P1 FAULT_STOP')
         elif cmd == CMD_START:
-            if not self._estop_latched and self.state in (STATE_IDLE, STATE_FINISHED):
+            if not self._estop_latched and self.state in (STATE_IDLE, STATE_FINISHED, STATE_MANUAL):
+                self.fault_reason = ''
+                self._err_integral = 0.0
+                self._lost_since = 0.0
+                self._obs_stop_since = 0.0
+                self._manual_vel = (0.0, 0.0, 0.0)
                 self.state = STATE_LINE_FOLLOW
                 self.get_logger().info('收到 START，进入 LINE_FOLLOW')
+        elif cmd == CMD_MANUAL_ON:
+            if not self._estop_latched:
+                self.fault_reason = ''
+                self._manual_vel = (0.0, 0.0, 0.0)
+                self._last_manual_rx = time.time()
+                self.state = STATE_MANUAL
+                self.get_logger().info('收到 MANUAL_ON，进入上位机手动遥控模式（蓝灯）')
+        elif cmd == CMD_MANUAL_OFF:
+            if self.state == STATE_MANUAL:
+                self._manual_vel = (0.0, 0.0, 0.0)
+                self.state = STATE_IDLE
+                self.get_logger().info('收到 MANUAL_OFF，退出遥控模式回到 IDLE')
         elif cmd == CMD_RESET:
             self._estop_latched = False
+            self.fault_reason = ''
             self.disinfect_done = 0
+            self._err_integral = 0.0
             self._lost_since = 0.0
             self._cross_until = 0.0
             self._disinfect_until = 0.0
             self._cooldown_until = 0.0
+            self._obs_stop_since = 0.0
+            self._detour_until = 0.0
+            self._manual_vel = (0.0, 0.0, 0.0)
             self.state = STATE_IDLE
             self.get_logger().info('收到 RESET，状态与计数已清零，回到 IDLE')
+
+    def _on_manual_cmd(self, msg: String) -> None:
+        """接收上位机手动遥控速度，由主控单出口限幅下发。"""
+        data = loads_json(msg.data)
+        if not data or self._estop_latched:
+            return
+        active = bool(data.get('active', True))
+        if not active:
+            self._manual_vel = (0.0, 0.0, 0.0)
+            if self.state == STATE_MANUAL:
+                self.state = STATE_IDLE
+            return
+
+        vx = max(-self.manual_max_vx, min(self.manual_max_vx, float(data.get('linear_x', 0.0))))
+        vy = max(-self.manual_max_vy, min(self.manual_max_vy, float(data.get('linear_y', 0.0))))
+        wz = max(-self.manual_max_wz, min(self.manual_max_wz, float(data.get('angular_z', 0.0))))
+        self._manual_vel = (vx, vy, wz)
+        self._last_manual_rx = time.time()
+        if self.state != STATE_MANUAL:
+            self.fault_reason = ''
+            self.state = STATE_MANUAL
+            self.get_logger().info('收到上位机遥控指令，自动切换至 MANUAL 模式（蓝灯）')
 
     def _set_led(self, color_name: str) -> None:
         self.led_color = color_name
@@ -187,37 +280,57 @@ class MissionFsmNode(Node):
             msg.repeat = int(repeat)
             self.buzzer_pub.publish(msg)
 
-    def _publish_cmd_vel(self, vx: float, wz: float) -> None:
+    def _publish_cmd_vel(self, vx: float, wz: float, vy: float = 0.0) -> None:
         twist = Twist()
         twist.linear.x = float(vx)
+        twist.linear.y = float(vy)
         twist.angular.z = float(wz)
         self.cmd_vel_pub.publish(twist)
 
-    def _compute_pd_wz(self, err: float) -> float:
+    def _compute_pid_wz(self, err: float) -> float:
+        """PID 差速转向计算：err 左负右正 -> wz 正为左转、负为右转。"""
         d_err = err - self._last_err
         self._last_err = err
+        self._err_integral = max(-2.0, min(2.0, self._err_integral + err * self.dt))
         if abs(err) > 0.05:
             self._last_dir = -1.0 if err < 0.0 else 1.0
-        wz = -(self.kp * err + self.kd * d_err)
+        wz = -(self.kp * err + self.ki * self._err_integral + self.kd * d_err)
         return max(-self.max_wz, min(self.max_wz, wz))
+
+    def _trigger_fault(self, reason: str) -> None:
+        self.fault_reason = reason
+        self.state = STATE_FAULT_STOP
+        self._set_led('RED')
+        self._beep(1800, 0.25, 0.1, 2)
+        self.get_logger().error(f'触发 P1 FAULT_STOP | reason={reason}')
 
     def _tick(self) -> None:
         now = time.time()
+        ir_fresh = self._last_ir_rx > 0.0 and (now - self._last_ir_rx) <= self.sensor_timeout
+        fusion_fresh = self._last_fusion_rx > 0.0 and (now - self._last_fusion_rx) <= self.sensor_timeout
+
         err = float(self.ir_data.get('err', 0.0))
         ir_bits = str(self.ir_data.get('bits', '0110'))
         is_cross = bool(self.ir_data.get('is_cross', False))
         is_lost = bool(self.ir_data.get('is_lost', False))
 
-        ev_type = str(self.fusion_data.get('event_type', EVENT_NONE))
-        ev_dist = float(self.fusion_data.get('dist_m', 9.99))
-        ev_verified = bool(self.fusion_data.get('verified', False))
+        ev_type = str(self.fusion_data.get('event_type', EVENT_NONE)) if fusion_fresh else EVENT_NONE
+        ev_dist = float(self.fusion_data.get('dist_m', 9.99)) if fusion_fresh else 9.99
+        ev_verified = bool(self.fusion_data.get('verified', False)) if fusion_fresh else False
 
-        vx, wz = 0.0, 0.0
+        vx, vy, wz = 0.0, 0.0, 0.0
 
         # ---- P1 最高：急停锁死 / 故障停机 ----
         if self._estop_latched or self.state == STATE_FAULT_STOP:
             self.state = STATE_FAULT_STOP
             self._set_led('RED')
+        # ---- 上位机手动遥控模式（超时自动归零停车，防止断连失控） ----
+        elif self.state == STATE_MANUAL:
+            self._set_led('BLUE')
+            if (now - self._last_manual_rx) <= self.manual_timeout:
+                vx, vy, wz = self._manual_vel
+            else:
+                vx, vy, wz = 0.0, 0.0, 0.0
         # ---- 待机与完工态 ----
         elif self.state == STATE_IDLE:
             self._set_led('OFF')
@@ -235,18 +348,33 @@ class MissionFsmNode(Node):
                 self.get_logger().info(
                     f'消杀完成 ({self.disinfect_done}/{self.disinfect_goal})，启动冷却锁 {self.cooldown_sec}s'
                 )
+        # ---- P3 进阶：麦轮横向绕障执行中 ----
+        elif self.state == STATE_OBS_DETOUR:
+            self._set_led('YELLOW')
+            if now >= self._detour_until:
+                self._obs_stop_since = 0.0
+                self.state = STATE_LINE_FOLLOW
+                self.get_logger().info('麦轮绕障动作结束，切回 LINE_FOLLOW 寻线')
+            else:
+                vx = self.slow_speed
+                vy = self._detour_dir * self.detour_vy
+                wz = 0.0
         else:
+            # 传感器看门狗：已收到过红外数据后若断流超时，立即 P1 安全停车
+            if self.enable_watchdog and self._last_ir_rx > 0.0 and not ir_fresh:
+                self._trigger_fault('IR_TIMEOUT')
+                self._publish_cmd_vel(0.0, 0.0, 0.0)
+                self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
+                return
+
             # 丢线超时监测（进入 P1 前先短时记忆回正）
             if is_lost:
                 if self._lost_since <= 0.0:
                     self._lost_since = now
                 if (now - self._lost_since) >= self.lost_recover_sec:
-                    self.state = STATE_FAULT_STOP
-                    self._set_led('RED')
-                    self._beep(1800, 0.25, 0.1, 2)
-                    self.get_logger().error('丢线超时，触发 P1 FAULT_STOP')
-                    self._publish_cmd_vel(0.0, 0.0)
-                    self._publish_state(0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
+                    self._trigger_fault('LINE_LOST_TIMEOUT')
+                    self._publish_cmd_vel(0.0, 0.0, 0.0)
+                    self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
                     return
             else:
                 self._lost_since = 0.0
@@ -258,6 +386,7 @@ class MissionFsmNode(Node):
                 and ev_dist <= self.marker_stop_dist
                 and now >= self._cooldown_until
             ):
+                self._obs_stop_since = 0.0
                 self.state = STATE_DISINFECTING
                 self._disinfect_until = now + self.disinfect_sec
                 self._set_led('RED')
@@ -271,23 +400,38 @@ class MissionFsmNode(Node):
                 and self.disinfect_done >= self.disinfect_goal
                 and ev_dist <= self.marker_stop_dist
             ):
+                self._obs_stop_since = 0.0
                 self.state = STATE_FINISHED
                 self._set_led('OFF')
                 self._beep(1500, 0.15, 0.1, 3)
                 self.get_logger().info('已达标并抵达终点立牌，任务完工 FINISHED！')
 
-            # P3 触发：普通静态障碍物（远距黄灯减速，近距停车待命）
+            # P3 触发：普通静态障碍物（近距停车待命 / 可选超时麦轮绕障，远距黄灯减速）
             elif ev_verified and ev_type == EVENT_OBSTACLE and ev_dist <= self.obs_stop_dist:
                 self.state = STATE_OBS_STOP
                 self._set_led('YELLOW')
+                if self._obs_stop_since <= 0.0:
+                    self._obs_stop_since = now
+                elif self.enable_detour and (now - self._obs_stop_since) >= self.detour_wait_sec:
+                    left_d = float(self.fusion_data.get('left_min_dist_m', 9.99))
+                    right_d = float(self.fusion_data.get('right_min_dist_m', 9.99))
+                    self._detour_dir = 1.0 if left_d >= right_d else -1.0
+                    self._detour_until = now + self.detour_dur_sec
+                    self.state = STATE_OBS_DETOUR
+                    side_str = '左侧' if self._detour_dir > 0 else '右侧'
+                    self.get_logger().info(
+                        f'障碍持续阻塞，向{side_str}麦轮侧移绕障 (L={left_d:.2f}m, R={right_d:.2f}m)'
+                    )
             elif ev_verified and ev_type == EVENT_OBSTACLE and ev_dist <= self.obs_slow_dist:
+                self._obs_stop_since = 0.0
                 self.state = STATE_OBS_SLOW
                 self._set_led('YELLOW')
                 vx = self.slow_speed
-                wz = self._compute_pd_wz(err)
+                wz = self._compute_pid_wz(err)
 
             # P4：正常循迹 / 路口直行 / 短时丢线回正
             elif is_cross or now < self._cross_until:
+                self._obs_stop_since = 0.0
                 if is_cross:
                     self._cross_until = now + self.cross_pass_sec
                 self.state = STATE_CROSS_PASS
@@ -295,33 +439,51 @@ class MissionFsmNode(Node):
                 vx = self.cross_speed
                 wz = 0.0
             elif is_lost:
+                self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('YELLOW')
                 vx = 0.0
                 wz = -self._last_dir * self.lost_recover_wz
             else:
+                self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('GREEN')
                 vx = self.cruise_speed
-                wz = self._compute_pd_wz(err)
+                wz = self._compute_pid_wz(err)
 
-        self._publish_cmd_vel(vx, wz)
-        self._publish_state(vx, wz, err, ir_bits, ev_dist, ev_type, now)
+        self._publish_cmd_vel(vx, wz, vy)
+        self._publish_state(vx, vy, wz, err, ir_bits, ev_dist, ev_type, now)
 
     def _publish_state(
-        self, vx: float, wz: float, err: float, ir_bits: str, dist_m: float, ev_type: str, ts: float
+        self,
+        vx: float,
+        vy: float,
+        wz: float,
+        err: float,
+        ir_bits: str,
+        dist_m: float,
+        ev_type: str,
+        ts: float,
     ) -> None:
+        disinfect_remain = (
+            max(0.0, self._disinfect_until - ts) if self.state == STATE_DISINFECTING else 0.0
+        )
+        cooldown_remain = max(0.0, self._cooldown_until - ts)
         msg = String()
         msg.data = dumps_json({
             'state': self.state,
             'led': self.led_color,
             'linear_x': round(vx, 3),
+            'linear_y': round(vy, 3),
             'angular_z': round(wz, 3),
             'err': round(err, 3),
             'ir_bits': ir_bits,
             'obstacle_dist_m': round(dist_m, 3),
             'disinfect_done': self.disinfect_done,
             'disinfect_goal': self.disinfect_goal,
+            'disinfect_remain_sec': round(disinfect_remain, 2),
+            'cooldown_remain_sec': round(cooldown_remain, 2),
+            'fault_reason': self.fault_reason,
             'fusion_event': ev_type,
             'ts': round(ts, 3),
         })
@@ -336,7 +498,7 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        node._publish_cmd_vel(0.0, 0.0)
+        node._publish_cmd_vel(0.0, 0.0, 0.0)
         node.destroy_node()
         rclpy.shutdown()
 

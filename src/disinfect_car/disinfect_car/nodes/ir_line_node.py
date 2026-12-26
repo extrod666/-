@@ -1,9 +1,12 @@
 """板块 A：4 路红外循迹节点（ir_line_node）。
 
 职责：
-1. 抽象 4 路红外硬件读取（支持 sim / gpio / i2c 模式，屏蔽黑线电平极性）。
-2. 将 [L2, L1, R1, R2] 映射为归一化偏差 err（左负右正）。
-3. 多帧防抖判定十字/T 字路口（1111）与丢线（0000）。
+1. 抽象 4 路红外硬件读取，支持 3 种模式：
+   - ros_topic（推荐，实车默认）：订阅 MentorPi 官方 /ros_robot_controller/linefollow4ch
+   - gpio：树莓派 GPIO 直连读取
+   - sim：离线模拟模式（默认居中 0110，便于虚拟机联调）
+2. 屏蔽黑线高低电平极性，统一输出 [L2, L1, R1, R2]（'1'=压黑线, '0'=白地）。
+3. 将 4 位组合映射为归一化偏差 err（左负右正），多帧防抖判定路口（1111）与丢线（0000）。
 4. 发布 JSON 状态至 /ir_line/state。
 """
 
@@ -14,7 +17,16 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 
-from disinfect_car.topics import TOPIC_IR_LINE_STATE, dumps_json
+from disinfect_car.topics import TOPIC_IR_HARDWARE, TOPIC_IR_LINE_STATE, dumps_json
+
+# 兼容离线虚拟机环境（未安装 ros_robot_controller_msgs 时自动降级）
+try:
+    from ros_robot_controller_msgs.msg import LineFollow4CHState
+
+    HAS_IR_RRC_MSG = True
+except ImportError:
+    LineFollow4CHState = None
+    HAS_IR_RRC_MSG = False
 
 # 4 位组合（约定 1=黑线, 0=白地）到归一化偏差的映射（左负右正）
 PATTERN_ERR_MAP: Dict[str, float] = {
@@ -36,7 +48,8 @@ class IrLineNode(Node):
     def __init__(self) -> None:
         super().__init__('ir_line_node')
 
-        self.declare_parameter('reader_mode', 'sim')
+        self.declare_parameter('reader_mode', 'ros_topic')
+        self.declare_parameter('ir_topic', TOPIC_IR_HARDWARE)
         self.declare_parameter('black_level', 1)
         self.declare_parameter('gpio_pins', [17, 27, 22, 23])
         self.declare_parameter('publish_rate_hz', 30.0)
@@ -44,12 +57,18 @@ class IrLineNode(Node):
         self.declare_parameter('lost_confirm_frames', 4)
 
         self.reader_mode = str(self.get_parameter('reader_mode').value).lower()
+        self.ir_topic = str(self.get_parameter('ir_topic').value)
         self.black_level = int(self.get_parameter('black_level').value)
         self.gpio_pins: List[int] = list(self.get_parameter('gpio_pins').value)
         self.cross_confirm = int(self.get_parameter('cross_confirm_frames').value)
         self.lost_confirm = int(self.get_parameter('lost_confirm_frames').value)
 
-        self._gpio = self._init_hardware()
+        self._gpio: Optional[object] = None
+        self._hw_bits: Optional[str] = None
+        self._last_hw_ts = 0.0
+        self._ir_sub = None
+
+        self._init_hardware()
         self._cross_streak = 0
         self._lost_streak = 0
         self._last_err = 0.0
@@ -62,8 +81,21 @@ class IrLineNode(Node):
             f'ir_line_node 已启动 | mode={self.reader_mode} | black_level={self.black_level}'
         )
 
-    def _init_hardware(self) -> Optional[object]:
-        """初始化红外硬件接口；Day 1 核查实车引脚/地址后在此补全驱动。"""
+    def _init_hardware(self) -> None:
+        """初始化红外硬件接口；离线环境无驱动时自动降级为 sim 模式。"""
+        if self.reader_mode == 'ros_topic':
+            if HAS_IR_RRC_MSG and LineFollow4CHState is not None:
+                self._ir_sub = self.create_subscription(
+                    LineFollow4CHState, self.ir_topic, self._on_hw_ir, 10
+                )
+                self.get_logger().info(f'已订阅 MentorPi 4 路红外话题: {self.ir_topic}')
+                return
+            self.get_logger().warn(
+                '未找到 ros_robot_controller_msgs.msg.LineFollow4CHState，自动降级为 sim 模式'
+            )
+            self.reader_mode = 'sim'
+            return
+
         if self.reader_mode == 'gpio':
             try:
                 import RPi.GPIO as GPIO  # type: ignore
@@ -71,23 +103,39 @@ class IrLineNode(Node):
                 GPIO.setmode(GPIO.BCM)
                 for pin in self.gpio_pins:
                     GPIO.setup(pin, GPIO.IN)
+                self._gpio = GPIO
                 self.get_logger().info(f'GPIO 初始化成功，引脚: {self.gpio_pins}')
-                return GPIO
             except Exception as exc:  # noqa: BLE001
                 self.get_logger().warn(f'GPIO 初始化失败，自动降级为 sim 模式: {exc}')
                 self.reader_mode = 'sim'
-                return None
+            return
 
         if self.reader_mode == 'i2c':
-            # TODO(板块 A): Day 1 确认 I2C 地址与寄存器后，用 smbus2 初始化
-            self.get_logger().warn('I2C 驱动尚未填写，当前使用 sim 模式占位')
+            self.get_logger().warn('I2C 驱动未配置，自动降级为 sim 模式')
             self.reader_mode = 'sim'
-            return None
 
-        return None
+    def _on_hw_ir(self, msg: object) -> None:
+        """接收 MentorPi 底层 /ros_robot_controller/linefollow4ch 四路红外状态。"""
+        try:
+            raw = [
+                int(bool(getattr(msg, 'ch1'))),
+                int(bool(getattr(msg, 'ch2'))),
+                int(bool(getattr(msg, 'ch3'))),
+                int(bool(getattr(msg, 'ch4'))),
+            ]
+            norm = ['1' if val == self.black_level else '0' for val in raw]
+            self._hw_bits = ''.join(norm)
+            self._last_hw_ts = time.time()
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().error(f'解析四路红外消息失败: {exc}')
 
-    def _read_bits(self) -> str:
+    def _read_bits(self) -> Optional[str]:
         """读取 4 位归一化红外状态，统一约定 '1'=压黑线, '0'=白地。"""
+        if self.reader_mode == 'ros_topic':
+            if self._hw_bits is None or (time.time() - self._last_hw_ts) > 1.0:
+                return None
+            return self._hw_bits
+
         if self.reader_mode == 'gpio' and self._gpio is not None:
             raw = [self._gpio.input(pin) for pin in self.gpio_pins]
             norm = ['1' if val == self.black_level else '0' for val in raw]
@@ -98,6 +146,9 @@ class IrLineNode(Node):
 
     def _on_timer(self) -> None:
         bits = self._read_bits()
+        if bits is None:
+            # ros_topic 模式下尚未收到硬件消息时不发布虚假数据，交给主控看门狗监测
+            return
 
         if bits == '1111':
             self._cross_streak += 1
@@ -126,6 +177,7 @@ class IrLineNode(Node):
             'err': round(err, 3),
             'is_cross': is_cross,
             'is_lost': is_lost,
+            'mode': self.reader_mode,
             'ts': round(time.time(), 3),
         })
         self.pub.publish(msg)

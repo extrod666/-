@@ -3,13 +3,17 @@
 
 ir_line_node:
   ros__parameters:
-    # 硬件读取模式：sim（离线模拟）/ gpio（树莓派 GPIO）/ i2c（I2C 扩展模块）
-    reader_mode: "sim"
-    # 黑线电平极性：若压到黑胶带时模块输出 1，则填 1；若输出 0，则填 0
+    # 硬件读取模式：
+    #   ros_topic（推荐，订阅 MentorPi 官方 /ros_robot_controller/linefollow4ch）
+    #   gpio（树莓派 GPIO 直连）/ i2c（I2C 扩展模块）/ sim（离线模拟）
+    reader_mode: "ros_topic"
+    # MentorPi 官方 4 路红外话题（仅 reader_mode=ros_topic 时生效）
+    ir_topic: "/ros_robot_controller/linefollow4ch"
+    # 黑线电平极性：若压到黑胶带时模块输出 1/True，则填 1；若输出 0/False，则填 0
     black_level: 1
-    # GPIO BCM 引脚号 [L2, L1, R1, R2]（仅 reader_mode=gpio 时生效，Day 1 核实后填入）
+    # GPIO BCM 引脚号 [L2, L1, R1, R2]（仅 reader_mode=gpio 时生效）
     gpio_pins: [17, 27, 22, 23]
-    # 采样频率 (Hz)
+    # 采样发布频率 (Hz)
     publish_rate_hz: 30.0
     # 防抖连续帧数（路口与丢线判定）
     cross_confirm_frames: 3
@@ -23,15 +27,22 @@ vision_marker_node:
     camera_hfov_deg: 60.0
     # 是否发布带检测框的调试图像
     publish_debug_image: true
+    # 连续命中确认帧数（防单帧反光误报）
+    confirm_frames: 2
 
 perception_fusion_node:
   ros__parameters:
-    # 激光雷达话题
+    # 激光雷达话题（MentorPi 常见为 /scan_raw 或 /scan）
     scan_topic: "/scan_raw"
     # 雷达 0° 相对车头正前方的安装偏移角（度）
     lidar_angle_offset_deg: 0.0
+    # 雷达坐标系方向：标准 ROS LaserScan 逆时针为正（左正右负），置 true 会自动转换为与视觉一致的“左负右正”
+    lidar_ccw_positive: true
     # 前向普通障碍物检测扇区半角（度），即 [-25°, +25°]
     front_half_angle_deg: 25.0
+    # 左右侧辅助测距扇区范围（度），用于绕障方向选择与调试显示
+    side_sector_min_deg: 25.0
+    side_sector_max_deg: 75.0
     # 视觉与雷达双向校核的方位角匹配半宽（度）
     match_half_angle_deg: 10.0
     # 普通障碍物减速距离 / 停车距离（米）
@@ -39,6 +50,10 @@ perception_fusion_node:
     obs_stop_dist_m: 0.30
     # 立式标识牌有效校核最大距离（米）
     marker_max_dist_m: 1.00
+    # 视觉消息超时时间（秒）
+    vision_timeout_sec: 0.6
+    # 雷达消息超时时间（秒）
+    scan_timeout_sec: 1.0
     # 融合输出频率 (Hz)
     publish_rate_hz: 15.0
 
@@ -48,8 +63,9 @@ mission_fsm_node:
     cruise_speed: 0.18
     slow_speed: 0.07
     cross_speed: 0.16
-    # PD 差速转向参数（根据实车场地微调）
+    # PID 差速转向参数（根据实车场地微调，ki 默认 0.0 即 PD 控制）
     kp: 0.85
+    ki: 0.0
     kd: 0.18
     max_angular_z: 1.2
     # 路口直行保持时间 (s)
@@ -57,6 +73,9 @@ mission_fsm_node:
     # 丢线短时回正持续时间 (s)，超时触发 P1 红灯停机
     lost_recover_sec: 1.5
     lost_recover_angular_z: 0.45
+    # 传感器看门狗：运行态下红外或融合数据超时则自动安全停机
+    enable_watchdog: true
+    sensor_timeout_sec: 1.0
     # 消杀牌 / 终点牌停车距离阈值 (m)，建议略大于 obs_stop_dist_m
     marker_stop_dist_m: 0.45
     # 单点模拟消杀延时 (s) 与消杀后冷却锁定时间 (s)
@@ -64,12 +83,48 @@ mission_fsm_node:
     disinfect_cooldown_sec: 3.0
     # 预设消杀点数目标
     disinfect_goal: 3
+    # 遇障减速/停车距离（与 fusion 保持一致）
+    obs_slow_dist_m: 0.55
+    obs_stop_dist_m: 0.30
+    # 进阶：麦轮横向绕障开关（false=遇障黄灯待命直至移除；true=停等超时后麦轮侧移绕障）
+    enable_obstacle_detour: false
+    obs_detour_wait_sec: 2.5
+    obs_detour_lateral_speed: 0.12
+    obs_detour_duration_sec: 1.8
+    # 上位机手动遥控安全参数（超时未收到遥控心跳自动归零停车）
+    manual_cmd_timeout_sec: 0.6
+    manual_max_linear_x: 0.45
+    manual_max_linear_y: 0.35
+    manual_max_angular_z: 1.8
     # 控制循环频率 (Hz)
     control_rate_hz: 20.0
     # 上电后是否自动进入 LINE_FOLLOW（调试阶段建议 false，或发 /fsm/cmd START 启动）
     auto_start: false
     # 板载 RGB 灯珠索引（默认控制 0 和 1 两颗灯珠）
     rgb_indices: [0, 1]
+
+debug_monitor_node:
+  ros__parameters:
+    # 终端刷新频率 (Hz)
+    refresh_rate_hz: 2.0
+    # 节点离线判定阈值 (s)
+    stale_timeout_sec: 1.0
+    # 是否清屏刷新（独立终端运行推荐 true；随 launch 混合输出建议 false）
+    clear_screen: true
+    # 是否同时发布汇总 JSON 到 /debug/summary
+    publish_summary: true
+
+host_control_node:
+  ros__parameters:
+    # 上位机 HTTP 控制与遥测监听地址/端口（电脑浏览器访问 http://<树莓派IP>:8088）
+    listen_host: "0.0.0.0"
+    listen_port: 8088
+    # 遥控安全限幅
+    max_linear_x: 0.40
+    max_linear_y: 0.30
+    max_angular_z: 1.50
+    # 模块离线判定阈值 (s)
+    stale_timeout_sec: 1.0
 
 web_dashboard_node:
   ros__parameters:
