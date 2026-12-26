@@ -1,0 +1,83 @@
+# 公用参数配置（改动前请在群内同步，避免联调冲突）
+# 颜色 HSV 阈值已独立拆分至 color_hsv.yaml（由板块 B 专管）
+
+ir_line_node:
+  ros__parameters:
+    # 硬件读取模式：sim（离线模拟）/ gpio（树莓派 GPIO）/ i2c（I2C 扩展模块）
+    reader_mode: "sim"
+    # 黑线电平极性：若压到黑胶带时模块输出 1，则填 1；若输出 0，则填 0
+    black_level: 1
+    # GPIO BCM 引脚号 [L2, L1, R1, R2]（仅 reader_mode=gpio 时生效，Day 1 核实后填入）
+    gpio_pins: [17, 27, 22, 23]
+    # 采样频率 (Hz)
+    publish_rate_hz: 30.0
+    # 防抖连续帧数（路口与丢线判定）
+    cross_confirm_frames: 3
+    lost_confirm_frames: 4
+
+vision_marker_node:
+  ros__parameters:
+    # 摄像头彩色图话题（Day 1 用 ros2 topic list 确认实际前缀）
+    camera_topic: "/ascamera/camera_publisher/rgb0/image"
+    # 相机水平视场角（度），用于估算目标水平方位角
+    camera_hfov_deg: 60.0
+    # 是否发布带检测框的调试图像
+    publish_debug_image: true
+
+perception_fusion_node:
+  ros__parameters:
+    # 激光雷达话题
+    scan_topic: "/scan_raw"
+    # 雷达 0° 相对车头正前方的安装偏移角（度）
+    lidar_angle_offset_deg: 0.0
+    # 前向普通障碍物检测扇区半角（度），即 [-25°, +25°]
+    front_half_angle_deg: 25.0
+    # 视觉与雷达双向校核的方位角匹配半宽（度）
+    match_half_angle_deg: 10.0
+    # 普通障碍物减速距离 / 停车距离（米）
+    obs_slow_dist_m: 0.55
+    obs_stop_dist_m: 0.30
+    # 立式标识牌有效校核最大距离（米）
+    marker_max_dist_m: 1.00
+    # 融合输出频率 (Hz)
+    publish_rate_hz: 15.0
+
+mission_fsm_node:
+  ros__parameters:
+    # 正常循迹与遇障减速线速度 (m/s)
+    cruise_speed: 0.18
+    slow_speed: 0.07
+    cross_speed: 0.16
+    # PD 差速转向参数（根据实车场地微调）
+    kp: 0.85
+    kd: 0.18
+    max_angular_z: 1.2
+    # 路口直行保持时间 (s)
+    cross_pass_sec: 0.55
+    # 丢线短时回正持续时间 (s)，超时触发 P1 红灯停机
+    lost_recover_sec: 1.5
+    lost_recover_angular_z: 0.45
+    # 消杀牌 / 终点牌停车距离阈值 (m)，建议略大于 obs_stop_dist_m
+    marker_stop_dist_m: 0.45
+    # 单点模拟消杀延时 (s) 与消杀后冷却锁定时间 (s)
+    disinfect_duration_sec: 3.0
+    disinfect_cooldown_sec: 3.0
+    # 预设消杀点数目标
+    disinfect_goal: 3
+    # 控制循环频率 (Hz)
+    control_rate_hz: 20.0
+    # 上电后是否自动进入 LINE_FOLLOW（调试阶段建议 false，或发 /fsm/cmd START 启动）
+    auto_start: false
+    # 板载 RGB 灯珠索引（默认控制 0 和 1 两颗灯珠）
+    rgb_indices: [0, 1]
+
+web_dashboard_node:
+  ros__parameters:
+    # CSV 实验日志保存目录（相对运行目录或绝对路径）
+    log_dir: "docs/data"
+    # 是否记录 CSV 日志
+    enable_csv_log: true
+    # CSV 采样最小间隔 (s)
+    log_interval_sec: 0.1
+    # 预留 Web 服务端口
+    web_port: 8080

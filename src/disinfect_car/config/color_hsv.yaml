@@ -1,0 +1,17 @@
+# 板块 B 专管：立式标识牌 HSV 颜色阈值与形状过滤参数
+# 避开红/黄/绿三色 LED 灯色，默认：蓝色 = 消杀点，紫色 = 终点
+# OpenCV HSV 范围：H in [0, 179], S in [0, 255], V in [0, 255]
+# 使用 tools/tune_hsv.py 在实际场地光照下重新标定后更新此处。
+
+vision_marker_node:
+  ros__parameters:
+    # 轮廓最小面积（像素^2），过滤噪点与极远干扰
+    min_area: 1200
+    # 最小矩形度（轮廓面积 / 外接正矩形面积），过滤细长反光条
+    min_rectangularity: 0.55
+    # 蓝色消杀立牌 HSV 阈值
+    disinfect_hsv_low: [100, 100, 60]
+    disinfect_hsv_high: [128, 255, 255]
+    # 紫色终点立牌 HSV 阈值
+    finish_hsv_low: [130, 80, 60]
+    finish_hsv_high: [165, 255, 255]
