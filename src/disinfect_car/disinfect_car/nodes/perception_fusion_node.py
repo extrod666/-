@@ -27,6 +27,7 @@ from disinfect_car.topics import (
     EVENT_OBSTACLE,
     MARKER_DISINFECT,
     MARKER_FINISH,
+    MARKER_NONE,
     TOPIC_FUSION_EVENT,
     TOPIC_SCAN_RAW,
     TOPIC_VISION_MARKER,

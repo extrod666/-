@@ -19,7 +19,7 @@ from std_msgs.msg import String
 
 from disinfect_car.topics import TOPIC_IR_HARDWARE, TOPIC_IR_LINE_STATE, dumps_json
 
-# 兼容离线虚拟机环境（未安装 ros_robot_controller_msgs 时自动降级）
+# 离线虚拟机必须显式选择 sim；实车缺少消息定义时停止发布数据
 try:
     from ros_robot_controller_msgs.msg import LineFollow4CHState
 
@@ -82,7 +82,7 @@ class IrLineNode(Node):
         )
 
     def _init_hardware(self) -> None:
-        """初始化红外硬件接口；离线环境无驱动时自动降级为 sim 模式。"""
+        """初始化红外硬件接口；硬件失败时不发布模拟数据。"""
         if self.reader_mode == 'ros_topic':
             if HAS_IR_RRC_MSG and LineFollow4CHState is not None:
                 self._ir_sub = self.create_subscription(
@@ -90,10 +90,9 @@ class IrLineNode(Node):
                 )
                 self.get_logger().info(f'已订阅 MentorPi 4 路红外话题: {self.ir_topic}')
                 return
-            self.get_logger().warn(
-                '未找到 ros_robot_controller_msgs.msg.LineFollow4CHState，自动降级为 sim 模式'
+            self.get_logger().error(
+                '未找到 ros_robot_controller_msgs.msg.LineFollow4CHState；不发布模拟数据，等待硬件接口核查'
             )
-            self.reader_mode = 'sim'
             return
 
         if self.reader_mode == 'gpio':
@@ -106,13 +105,11 @@ class IrLineNode(Node):
                 self._gpio = GPIO
                 self.get_logger().info(f'GPIO 初始化成功，引脚: {self.gpio_pins}')
             except Exception as exc:  # noqa: BLE001
-                self.get_logger().warn(f'GPIO 初始化失败，自动降级为 sim 模式: {exc}')
-                self.reader_mode = 'sim'
+                self.get_logger().error(f'GPIO 初始化失败，不发布数据: {exc}')
             return
 
         if self.reader_mode == 'i2c':
-            self.get_logger().warn('I2C 驱动未配置，自动降级为 sim 模式')
-            self.reader_mode = 'sim'
+            self.get_logger().error('I2C 驱动未配置，不发布数据')
 
     def _on_hw_ir(self, msg: object) -> None:
         """接收 MentorPi 底层 /ros_robot_controller/linefollow4ch 四路红外状态。"""
@@ -141,8 +138,10 @@ class IrLineNode(Node):
             norm = ['1' if val == self.black_level else '0' for val in raw]
             return ''.join(norm)
 
-        # sim 模式默认居中压线（方便离线联调）
-        return '0110'
+        # 仅显式指定 sim 的离线环境才能发布模拟红外数据。
+        if self.reader_mode == 'sim':
+            return '0110'
+        return None
 
     def _on_timer(self) -> None:
         bits = self._read_bits()
