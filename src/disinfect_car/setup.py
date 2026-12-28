@@ -24,9 +24,13 @@ setup(
     entry_points={
         'console_scripts': [
             'ir_line_node = disinfect_car.nodes.ir_line_node:main',
+            'lidar_node = disinfect_car.nodes.lidar_node:main',
+            'ultrasonic_node = disinfect_car.nodes.ultrasonic_node:main',
             'vision_marker_node = disinfect_car.nodes.vision_marker_node:main',
             'perception_fusion_node = disinfect_car.nodes.perception_fusion_node:main',
             'mission_fsm_node = disinfect_car.nodes.mission_fsm_node:main',
+            'astar_nav_node = disinfect_car.nodes.astar_nav_node:main',
+            'semantic_map_node = disinfect_car.nodes.semantic_map_node:main',
             'web_dashboard_node = disinfect_car.nodes.web_dashboard_node:main',
             'debug_monitor_node = disinfect_car.nodes.debug_monitor_node:main',
             'host_control_node = disinfect_car.nodes.host_control_node:main',

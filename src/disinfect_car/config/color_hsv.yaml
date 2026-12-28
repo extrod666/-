@@ -1,17 +1,21 @@
-# 板块 B 专管：立式标识牌 HSV 颜色阈值与形状过滤参数
-# 避开红/黄/绿三色 LED 灯色，默认：蓝色 = 消杀点，紫色 = 终点
+# 视觉颜色识别 HSV 阈值与形状过滤参数（已针对实车摄像头与环境光校准）
 # OpenCV HSV 范围：H in [0, 179], S in [0, 255], V in [0, 255]
-# 使用 tools/tune_hsv.py 在实际场地光照下重新标定后更新此处。
 
 vision_marker_node:
   ros__parameters:
-    # 轮廓最小面积（像素^2），过滤噪点与极远干扰
+    # 轮廓面积过滤范围（像素^2）
     min_area: 1200
-    # 最小矩形度（轮廓面积 / 外接正矩形面积），过滤细长反光条
-    min_rectangularity: 0.55
-    # 蓝色消杀立牌 HSV 阈值
-    disinfect_hsv_low: [100, 100, 60]
-    disinfect_hsv_high: [128, 255, 255]
-    # 紫色终点立牌 HSV 阈值
-    finish_hsv_low: [130, 80, 60]
-    finish_hsv_high: [165, 255, 255]
+    max_area: 45000
+    # 最小球半径（像素）
+    min_radius: 20
+    # 红色小球（跨越 H=0/180 双区间）
+    red_hsv_low1: [0, 130, 55]
+    red_hsv_high1: [12, 255, 255]
+    red_hsv_low2: [158, 130, 55]
+    red_hsv_high2: [179, 255, 255]
+    # 绿色小球（抗蓝灯干扰：覆盖青绿区间并过滤背景低饱和淡绿柜体）
+    green_hsv_low: [55, 85, 120]
+    green_hsv_high: [105, 255, 255]
+    # 蓝色小球（高亮度实心区，配合距离变换断开桌面反光粘连）
+    blue_hsv_low: [115, 145, 200]
+    blue_hsv_high: [148, 255, 255]

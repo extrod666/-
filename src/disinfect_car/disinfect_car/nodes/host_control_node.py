@@ -2,18 +2,20 @@
 
 职责：
 1. 在树莓派 ROS 2 内启动轻量 HTTP 服务（纯 Python 标准库，零额外依赖），
-   供电脑上位机通过浏览器或脚本访问（默认 http://<树莓派IP>:8088）。
-2. 信息读取（GET /api/status、GET /api/frame.jpg）：
-   - 实时聚合 /fsm/state、/ir_line/state、/vision/marker、/fusion/event、/controller/cmd_vel，
-     统计各模块在线状态与频率；
-   - 可选输出 /vision/image_result 最新 JPEG 画面。
-3. 远程控制（POST /api/cmd、POST /api/teleop）：
+   供电脑上位机通过浏览器访问（默认 http://<树莓派IP>:8088）。
+2. 信息读取（GET /api/status、GET /api/map、GET /api/frame.jpg）：
+   - 实时聚合 /fsm/state、/ir_line/state、/lidar/state、/ultrasonic/state、
+     /vision/marker、/fusion/event、/semantic_map/state、/controller/cmd_vel；
+   - 提供实时 SLAM 综合语义地图数据（占据栅格 + 激光点云 + 黑线轨迹 + 消杀点）与摄像头调试画面。
+3. 远程控制（POST /api/cmd、POST /api/teleop、POST /api/map/cmd）：
    - 下发任务指令（START / ESTOP / RESET / MANUAL_ON / MANUAL_OFF）至 /fsm/cmd；
-   - 下发麦轮遥控速度至 /host/manual_cmd，由 mission_fsm_node 单出口限幅与安全看门狗仲裁。
+   - 下发麦轮遥控速度至 /host/manual_cmd；
+   - 下发综合地图清空轨迹指令至 /semantic_map/cmd。
 """
 
 import collections
 import json
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,7 +38,13 @@ from disinfect_car.topics import (
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
     TOPIC_IR_LINE_STATE,
+    TOPIC_LIDAR_STATE,
     TOPIC_MANUAL_CMD,
+    TOPIC_NAV_CMD,
+    TOPIC_NAV_STATE,
+    TOPIC_SEMANTIC_MAP,
+    TOPIC_SEMANTIC_MAP_CMD,
+    TOPIC_ULTRASONIC_STATE,
     TOPIC_VISION_DEBUG_IMG,
     TOPIC_VISION_MARKER,
     dumps_json,
@@ -101,7 +109,7 @@ INDEX_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MentorPi 上位机遥控与状态监控</title>
+<title>MentorPi 上位机遥控与综合地图监控</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8;
           --green:#22c55e; --yellow:#f59e0b; --red:#ef4444; --blue:#38bdf8; }
@@ -115,17 +123,22 @@ INDEX_HTML = """<!DOCTYPE html>
   .OFFLINE { background:#7f1d1d; color:#fca5a5; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
   .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
-  .card h2 { margin:0 0 10px; font-size:15px; color:var(--blue); display:flex; justify-content:space-between; }
+  .card.wide { grid-column: span 2; }
+  @media (max-width: 900px) { .card.wide { grid-column: span 1; } }
+  .card h2 { margin:0 0 10px; font-size:15px; color:var(--blue); display:flex; justify-content:space-between; align-items:center; }
   .row { display:flex; justify-content:space-between; margin:6px 0; font-size:14px; }
   .muted { color:var(--muted); }
-  .btns { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
-  button { border:none; border-radius:8px; padding:10px 14px; font-size:14px; font-weight:600;
+  .btns { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+  button { border:none; border-radius:8px; padding:8px 12px; font-size:13px; font-weight:600;
            cursor:pointer; color:#fff; background:#334155; user-select:none; }
   button:active { transform:scale(0.97); }
   .b-start { background:#16a34a; }
   .b-manual { background:#0284c7; }
   .b-reset { background:#475569; }
   .b-estop { background:#dc2626; }
+  .b-nav { background:#7c3aed; }
+  .b-pick { background:#d97706; }
+  .b-pick.active { background:#f59e0b; box-shadow:0 0 0 2px #fef08a; }
   .pad { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; max-width:280px; margin:10px auto; }
   .pad button { padding:16px 8px; font-size:15px; background:#1d4ed8; }
   .pad .stop { background:#b91c1c; }
@@ -137,8 +150,15 @@ INDEX_HTML = """<!DOCTYPE html>
   .ir-1 { background:#f8fafc; color:#0f172a; }
   .ir-0 { background:#0f172a; color:#64748b; }
   .led-dot { display:inline-block; width:12px; height:12px; border-radius:50%; margin-right:6px; vertical-align:middle; }
-  img.cam { width:100%; border-radius:8px; background:#020617; min-height:140px; object-fit:contain; }
+  img.cam { width:100%; border-radius:8px; background:#020617; min-height:160px; object-fit:contain; }
   .hint { font-size:12px; color:var(--muted); margin-top:8px; line-height:1.5; }
+  .map-wrap { position:relative; background:#0b1220; border:1px solid var(--border); border-radius:10px; overflow:hidden; }
+  canvas#mapCanvas { width:100%; height:420px; display:block; cursor:grab; }
+  canvas#mapCanvas:active { cursor:grabbing; }
+  .map-toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:8px; }
+  .legend { display:flex; flex-wrap:wrap; gap:10px; font-size:12px; color:var(--muted); margin-top:8px; }
+  .lg-item { display:inline-flex; align-items:center; gap:5px; }
+  .lg-sw { width:12px; height:12px; border-radius:3px; display:inline-block; }
 </style>
 </head>
 <body>
@@ -148,14 +168,56 @@ INDEX_HTML = """<!DOCTYPE html>
   </h1>
 
   <div class="grid">
+    <!-- 综合语义地图面板 -->
+    <div class="card wide">
+      <h2>
+        <span>实时综合地图 (2D 激光 SLAM + 障碍物 + 红外黑线轨迹 + 消杀点)</span>
+        <span id="mapHealth" class="badge OFFLINE">OFFLINE</span>
+      </h2>
+      <div class="map-toolbar">
+        <div class="btns" style="margin:0">
+          <button id="pickGoalBtn" class="b-pick" onclick="togglePickGoal()">🎯 标记目标点</button>
+          <button onclick="zoomMap(1.25)">+ 放大</button>
+          <button onclick="zoomMap(0.8)">- 缩小</button>
+          <button onclick="resetView()">居中重置</button>
+          <button class="b-reset" onclick="clearMapTracks()">清空轨迹/标记</button>
+          <button class="b-estop" onclick="resetSlamMap()">🔄 重新建图 (重置SLAM)</button>
+          <button class="b-manual" onclick="exportMapPng()">导出地图 PNG</button>
+        </div>
+        <div style="font-size:12px; color:var(--muted); display:flex; gap:12px; align-items:center;">
+          <label><input type="checkbox" id="followRobot" checked /> 跟随小车</label>
+          <span id="mapMeta">坐标系: - | 位姿: (0.00, 0.00, 0.0°)</span>
+        </div>
+      </div>
+      <div class="map-wrap">
+        <canvas id="mapCanvas" width="900" height="420"></canvas>
+      </div>
+      <div class="legend">
+        <span class="lg-item"><span class="lg-sw" style="background:#d7e0e8"></span>SLAM空地</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#ef4444"></span>SLAM静态障碍</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-radius:50%"></span>实时激光点云</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#111827;border:2px solid #38bdf8"></span>红外黑线轨迹</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#fb923c"></span>丢线预警点</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#38bdf8;border-radius:50%"></span>待消杀点</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#22c55e;border-radius:50%"></span>已消杀点</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#22c55e"></span>A*规划路径</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#f43f5e;border-radius:50%"></span>导航目标点</span>
+      </div>
+    </div>
+
     <div class="card">
       <h2><span>任务与遥控控制</span><span id="fsmStateTag" class="muted">-</span></h2>
       <div class="btns">
         <button class="b-start" onclick="sendCmd('START')">启动循迹 (START)</button>
+        <button class="b-nav" onclick="sendNav('START')">🚀 前往目标点 (A*)</button>
+        <button class="b-reset" onclick="sendNav('STOP')">取消导航</button>
         <button class="b-manual" onclick="sendCmd('MANUAL_ON')">手动遥控 (MANUAL)</button>
         <button class="b-reset" onclick="sendCmd('MANUAL_OFF')">退出遥控</button>
         <button class="b-reset" onclick="sendCmd('RESET')">复位清零 (RESET)</button>
         <button class="b-estop" onclick="sendCmd('ESTOP')">急停 (ESTOP)</button>
+      </div>
+      <div id="navHint" class="hint" style="margin:0 0 8px; color:#c4b5fd;">
+        A* 导航：请先点击地图上方“标记目标点”，再在地图上单击目标位置。
       </div>
       <div class="pad">
         <button onpointerdown="holdVel(0,1,0)" onpointerup="stopVel()" onpointerleave="stopVel()">↖ 左移 (Q)</button>
@@ -177,8 +239,7 @@ INDEX_HTML = """<!DOCTYPE html>
                oninput="document.getElementById('angVal').textContent=Number(this.value).toFixed(2)+' rad/s'" />
       </div>
       <div class="hint">
-        键盘支持：<b>W/S</b> 前进后退，<b>A/D</b> 左转右转，<b>Q/E</b> 麦轮左/右横移，<b>Space</b> 停车。<br/>
-        安全机制：松开按键或断网超过 0.6s 自动归零停车；ESTOP 优先级最高。
+        键盘支持：<b>W/S</b> 前进后退，<b>A/D</b> 左转右转，<b>Q/E</b> 麦轮横移，<b>Space</b> 停车。
       </div>
     </div>
 
@@ -194,7 +255,7 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2><span>4 路红外循迹 (IR)</span><span id="irHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <h2><span>4 路红外循迹 (ir_line_node)</span><span id="irHealth" class="badge OFFLINE">OFFLINE</span></h2>
       <div class="ir-bar" id="irBar">
         <div class="ir-bit ir-0">L2</div><div class="ir-bit ir-0">L1</div>
         <div class="ir-bit ir-0">R1</div><div class="ir-bit ir-0">R2</div>
@@ -202,22 +263,38 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="row"><span class="muted">归一化偏差 err</span><b id="irErr">0.00</b></div>
       <div class="row"><span class="muted">路口 / 丢线</span><span id="irFlags">false / false</span></div>
       <div class="row"><span class="muted">读取模式 / 频率</span><span id="irMeta">-</span></div>
-
-      <h2 style="margin-top:14px"><span>雷达 & 视觉融合校核</span><span id="fusHealth" class="badge OFFLINE">OFFLINE</span></h2>
-      <div class="row"><span class="muted">融合事件 (校核)</span><b id="fusEvent">NONE (false)</b></div>
-      <div class="row"><span class="muted">目标距离 / 方位角</span><span id="fusTarget">9.99m / 0.0°</span></div>
-      <div class="row"><span class="muted">左 / 前 / 右净空</span><b id="fusClear">9.99 / 9.99 / 9.99 m</b></div>
     </div>
 
     <div class="card">
-      <h2><span>视觉识别 (OpenCV)</span><span id="visHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <h2><span>二维激光雷达 (lidar_node)</span><span id="lidarHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <div class="row"><span class="muted">前向最小距离 / 角度</span><b id="lidarFront">9.99m / 0.0°</b></div>
+      <div class="row"><span class="muted">左侧 / 右侧净空</span><span id="lidarSides">9.99m / 9.99m</span></div>
+      <div class="row"><span class="muted">有效点数 / 减速 / 停车</span><span id="lidarMeta">0 / false / false</span></div>
+
+      <h2 style="margin-top:14px"><span>超声波近距防撞急停 (ultrasonic_node)</span><span id="ultraHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <div class="row"><span class="muted">实测距离</span><b id="ultraDist">9.99 m (0 mm)</b></div>
+      <div class="row"><span class="muted">急停阈值 / 触发状态</span><b id="ultraFlags">0.10m / 正常</b></div>
+    </div>
+
+    <div class="card">
+      <h2><span>激光+视觉轻量化校核 (perception_fusion)</span><span id="fusHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <div class="row"><span class="muted">校核事件 (verified)</span><b id="fusEvent">NONE (false)</b></div>
+      <div class="row"><span class="muted">目标距离 / 方位角</span><span id="fusTarget">9.99m / 0.0°</span></div>
+      <div class="row"><span class="muted">左 / 前 / 右激光净空</span><b id="fusClear">9.99 / 9.99 / 9.99 m</b></div>
+      <div class="hint">
+        常规障碍物完全由二维激光雷达识别；视觉识别到色块后由雷达同方位测距校核距离，滤除远景杂色误报。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>视觉识别 (vision_marker_node)</span><span id="visHealth" class="badge OFFLINE">OFFLINE</span></h2>
       <div class="row"><span class="muted">识别目标</span><b id="visType">NONE</b></div>
       <div class="row"><span class="muted">方位角 / 面积 / 置信</span><span id="visDetail">0.0° / 0 / 0.00</span></div>
       <div class="row"><span class="muted">视觉帧率</span><span id="visFps">0.0 FPS</span></div>
       <div style="margin-top:8px">
-        <label style="font-size:13px"><input type="checkbox" id="camToggle" /> 开启实时调试画面 (2Hz)</label>
+        <label style="font-size:13px"><input type="checkbox" id="camToggle" checked /> 开启实时调试画面 (2Hz)</label>
       </div>
-      <img id="camImg" class="cam" alt="未开启画面或无摄像头数据" />
+      <img id="camImg" class="cam" alt="等待摄像头画面..." />
     </div>
   </div>
 
@@ -284,7 +361,338 @@ window.addEventListener('keyup', (e) => {
   if (e.key.toLowerCase() === activeKey) { activeKey = null; stopVel(true); }
 });
 
-const ledColorCss = {GREEN:'#22c55e', YELLOW:'#f59e0b', RED:'#ef4444', BLUE:'#38bdf8', OFF:'#64748b'};
+const ledColorCss = {GREEN:'#22c55e', YELLOW:'#f59e0b', RED:'#ef4444', BLUE:'#38bdf8', OFF:'#94a3b8'};
+
+// ---------- 综合地图 Canvas 渲染器 ----------
+const mapCanvas = document.getElementById('mapCanvas');
+const ctx = mapCanvas.getContext('2d');
+let mapScale = 110; // px per meter
+let viewCenter = {x: 0, y: 0};
+let dragging = false;
+let dragStart = {x: 0, y: 0};
+let pickGoalMode = false;
+let latestMap = null;
+let gridImg = null;
+let gridImgSeq = -1;
+let gridImgLoaded = false;
+
+function zoomMap(factor) {
+  mapScale = Math.max(25, Math.min(400, mapScale * factor));
+  drawMap();
+}
+
+function resetView() {
+  mapScale = 110;
+  if (latestMap && latestMap.pose) {
+    viewCenter.x = latestMap.pose.x || 0;
+    viewCenter.y = latestMap.pose.y || 0;
+  } else {
+    viewCenter = {x: 0, y: 0};
+  }
+  drawMap();
+}
+
+async function sendNav(cmd, extra = {}) {
+  stopVel(false);
+  await fetch('/api/nav', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(Object.assign({cmd}, extra))
+  }).catch(()=>{});
+}
+
+function togglePickGoal() {
+  pickGoalMode = !pickGoalMode;
+  const btn = document.getElementById('pickGoalBtn');
+  btn.classList.toggle('active', pickGoalMode);
+  btn.textContent = pickGoalMode ? '🎯 请在地图上点击位置...' : '🎯 标记目标点';
+  mapCanvas.style.cursor = pickGoalMode ? 'crosshair' : 'grab';
+}
+
+async function clearMapTracks() {
+  await fetch('/api/map/cmd', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({cmd: 'CLEAR'})
+  }).catch(()=>{});
+  await sendNav('CLEAR');
+}
+
+async function resetSlamMap() {
+  gridImg = null;
+  gridImgLoaded = false;
+  gridImgSeq = -1;
+  document.getElementById('mapMeta').textContent = '正在重启 SLAM 重新建图，请稍候 2~3 秒...';
+  await fetch('/api/map/cmd', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({cmd: 'RESET_SLAM'})
+  }).catch(()=>{});
+  await sendNav('CLEAR');
+}
+
+function exportMapPng() {
+  const a = document.createElement('a');
+  a.download = `mentorpi_map_${new Date().toISOString().replace(/[:.]/g,'-')}.png`;
+  a.href = mapCanvas.toDataURL('image/png');
+  a.click();
+}
+
+mapCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  zoomMap(e.deltaY < 0 ? 1.15 : 0.87);
+});
+mapCanvas.addEventListener('pointerdown', (e) => {
+  if (pickGoalMode) {
+    const rect = mapCanvas.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) * (mapCanvas.width / rect.width);
+    const cy = (e.clientY - rect.top) * (mapCanvas.height / rect.height);
+    const wx = viewCenter.x + (cx - mapCanvas.width * 0.5) / mapScale;
+    const wy = viewCenter.y - (cy - mapCanvas.height * 0.5) / mapScale;
+    sendNav('SET_GOAL', {x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3))});
+    togglePickGoal();
+    return;
+  }
+  dragging = true;
+  dragStart = {x: e.clientX, y: e.clientY};
+  document.getElementById('followRobot').checked = false;
+});
+window.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - dragStart.x;
+  const dy = e.clientY - dragStart.y;
+  dragStart = {x: e.clientX, y: e.clientY};
+  viewCenter.x -= dx / mapScale;
+  viewCenter.y += dy / mapScale;
+  drawMap();
+});
+window.addEventListener('pointerup', () => { dragging = false; });
+
+function w2c(wx, wy) {
+  return [
+    mapCanvas.width * 0.5 + (wx - viewCenter.x) * mapScale,
+    mapCanvas.height * 0.5 - (wy - viewCenter.y) * mapScale
+  ];
+}
+
+function drawMap() {
+  const W = mapCanvas.width, H = mapCanvas.height;
+  ctx.fillStyle = '#0b1220';
+  ctx.fillRect(0, 0, W, H);
+
+  if (!latestMap) {
+    ctx.fillStyle = '#64748b';
+    ctx.font = '14px sans-serif';
+    ctx.fillText('等待综合地图节点 (/semantic_map/state) 数据...', 20, 32);
+    return;
+  }
+
+  const pose = latestMap.pose || {x:0, y:0, yaw_deg:0, led:'OFF'};
+  if (document.getElementById('followRobot').checked) {
+    viewCenter.x = pose.x || 0;
+    viewCenter.y = pose.y || 0;
+  }
+
+  // 1) SLAM 栅格底图（双缓冲，刷新时不闪黑）
+  const g = latestMap.grid;
+  if (g && gridImg && gridImgLoaded && g.width > 0 && g.height > 0) {
+    const left = g.origin_x;
+    const top = g.origin_y + g.height * g.resolution;
+    const [cx, cy] = w2c(left, top);
+    const dw = g.width * g.resolution * mapScale;
+    const dh = g.height * g.resolution * mapScale;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(gridImg, cx, cy, dw, dh);
+  }
+
+  // 2) 1米世界坐标网格
+  ctx.strokeStyle = 'rgba(148,163,184,0.16)';
+  ctx.lineWidth = 1;
+  const minX = Math.floor(viewCenter.x - W / (2 * mapScale));
+  const maxX = Math.ceil(viewCenter.x + W / (2 * mapScale));
+  const minY = Math.floor(viewCenter.y - H / (2 * mapScale));
+  const maxY = Math.ceil(viewCenter.y + H / (2 * mapScale));
+  ctx.beginPath();
+  for (let gx = minX; gx <= maxX; gx++) {
+    const [px] = w2c(gx, 0);
+    ctx.moveTo(px, 0); ctx.lineTo(px, H);
+  }
+  for (let gy = minY; gy <= maxY; gy++) {
+    const [, py] = w2c(0, gy);
+    ctx.moveTo(0, py); ctx.lineTo(W, py);
+  }
+  ctx.stroke();
+
+  // 原点十字
+  const [ox, oy] = w2c(0, 0);
+  ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+  ctx.beginPath();
+  ctx.moveTo(ox - 8, oy); ctx.lineTo(ox + 8, oy);
+  ctx.moveTo(ox, oy - 8); ctx.lineTo(ox, oy + 8);
+  ctx.stroke();
+
+  // 3) 小车历史轨迹（细虚线）
+  const rpath = latestMap.robot_path || [];
+  if (rpath.length > 1) {
+    ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    rpath.forEach((p, idx) => {
+      const [px, py] = w2c(p[0], p[1]);
+      if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 4) 红外识别黑线轨迹（亮青外框 + 黑实线；丢线点橙红标出）
+  const lpts = latestMap.line_pts || [];
+  if (lpts.length > 1) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.strokeStyle = pass === 0 ? '#38bdf8' : '#090d16';
+      ctx.lineWidth = pass === 0 ? 7 : 4;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < lpts.length; i++) {
+        const [wx, wy, onLine] = lpts[i];
+        if (!onLine) { started = false; continue; }
+        const [px, py] = w2c(wx, wy);
+        if (!started) { ctx.moveTo(px, py); started = true; }
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#fb923c';
+    for (let i = 0; i < lpts.length; i++) {
+      if (!lpts[i][2]) {
+        const [px, py] = w2c(lpts[i][0], lpts[i][1]);
+        ctx.beginPath(); ctx.arc(px, py, 3.5, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+
+  // 5) 当前帧激光雷达障碍物点云
+  const spts = latestMap.scan_pts || [];
+  ctx.fillStyle = '#facc15';
+  for (let i = 0; i < spts.length; i++) {
+    const [px, py] = w2c(spts[i][0], spts[i][1]);
+    ctx.fillRect(px - 2, py - 2, 4, 4);
+  }
+
+  // 6) 消杀点 & 终点语义地标
+  const markers = latestMap.markers || [];
+  markers.forEach((mk) => {
+    const [px, py] = w2c(mk.x, mk.y);
+    ctx.save();
+    if (mk.type === 'FINISH') {
+      ctx.fillStyle = '#c084fc';
+      ctx.beginPath();
+      ctx.moveTo(px, py - 9); ctx.lineTo(px + 9, py);
+      ctx.lineTo(px, py + 9); ctx.lineTo(px - 9, py);
+      ctx.closePath(); ctx.fill();
+    } else {
+      ctx.fillStyle = mk.status === 'DONE' ? '#22c55e' : '#38bdf8';
+      ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 11px sans-serif';
+    const tag = mk.type === 'FINISH' ? '终点' : (mk.status === 'DONE' ? `✓消杀#${mk.id}` : `消杀#${mk.id}`);
+    ctx.fillText(tag, px + 10, py + 4);
+    ctx.restore();
+  });
+
+  // 6.5) A* 规划路径与目标点
+  const nav = latestMap.nav || {};
+  const navPath = nav.path || [];
+  if (navPath.length > 1) {
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    navPath.forEach((p, idx) => {
+      const [px, py] = w2c(p[0], p[1]);
+      if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  }
+  if (nav.goal) {
+    const [gx, gy] = w2c(nav.goal.x, nav.goal.y);
+    ctx.save();
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(gx, gy, 11, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#f43f5e';
+    ctx.beginPath(); ctx.arc(gx, gy, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fecdd3';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.fillText(`GOAL (${nav.goal.x.toFixed(2)}, ${nav.goal.y.toFixed(2)})`, gx + 14, gy + 4);
+    ctx.restore();
+  }
+
+  // 7) 小车实时位姿箭头（与三色 LED 同步）
+  const [rx, ry] = w2c(pose.x || 0, pose.y || 0);
+  const yawRad = -(pose.yaw_deg || 0) * Math.PI / 180.0;
+  ctx.save();
+  ctx.translate(rx, ry);
+  ctx.rotate(yawRad);
+  ctx.fillStyle = ledColorCss[pose.led] || '#38bdf8';
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(14, 0);
+  ctx.lineTo(-10, -9);
+  ctx.lineTo(-6, 0);
+  ctx.lineTo(-10, 9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // 比例尺
+  ctx.fillStyle = 'rgba(15,23,42,0.75)';
+  ctx.fillRect(10, H - 30, 120, 22);
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(18, H - 16); ctx.lineTo(18 + mapScale * 0.5, H - 16); ctx.stroke();
+  ctx.fillStyle = '#e2e8f0'; ctx.font = '11px sans-serif';
+  ctx.fillText('0.5 m', 22 + mapScale * 0.5, H - 13);
+}
+
+async function pollMap() {
+  try {
+    const res = await fetch('/api/map');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !data.pose) return;
+    latestMap = data;
+    if (data.grid && data.grid_png_b64) {
+      if (data.grid.seq !== gridImgSeq) {
+        const nextSeq = data.grid.seq;
+        const nextImg = new Image();
+        nextImg.onload = () => {
+          gridImg = nextImg;
+          gridImgSeq = nextSeq;
+          gridImgLoaded = true;
+          drawMap();
+        };
+        nextImg.src = 'data:image/png;base64,' + data.grid_png_b64;
+      }
+    } else {
+      gridImg = null;
+      gridImgLoaded = false;
+    }
+    const p = data.pose;
+    const slamTag = data.slam_ready ? 'SLAM已建图' : '等待SLAM(/map)';
+    document.getElementById('mapMeta').textContent =
+      `坐标系:${data.frame} (${slamTag}) | 位姿:(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.yaw_deg.toFixed(1)}°) | 黑线点:${(data.line_pts||[]).length}`;
+    const nav = data.nav || {};
+    if (nav.message) {
+      const distTxt = nav.goal ? ` | 距目标 ${Number(nav.dist_to_goal_m || 0).toFixed(2)}m` : '';
+      document.getElementById('navHint').textContent = `A* 导航 [${nav.status || 'IDLE'}]: ${nav.message}${distTxt}`;
+    }
+    drawMap();
+  } catch (e) {}
+}
 
 async function pollStatus() {
   try {
@@ -294,8 +702,11 @@ async function pollStatus() {
     const m = st.modules;
     setBadge('fsmHealth', m.fsm.health, m.fsm.hz);
     setBadge('irHealth', m.ir.health, m.ir.hz);
+    setBadge('lidarHealth', m.lidar.health, m.lidar.hz);
+    setBadge('ultraHealth', m.ultrasonic.health, m.ultrasonic.hz);
     setBadge('fusHealth', m.fusion.health, m.fusion.hz);
     setBadge('visHealth', m.vision.health, m.vision.hz);
+    setBadge('mapHealth', m.semantic_map.health, m.semantic_map.hz);
 
     const fsm = m.fsm.data || {};
     document.getElementById('stState').textContent = fsm.state || '-';
@@ -323,6 +734,22 @@ async function pollStatus() {
     document.getElementById('irFlags').textContent = `${ir.is_cross ?? false} / ${ir.is_lost ?? false}`;
     document.getElementById('irMeta').textContent = `${ir.mode || '-'} / ${m.ir.hz}Hz`;
 
+    const lid = m.lidar.data || {};
+    document.getElementById('lidarFront').textContent =
+      `${Number(lid.front_min_dist_m ?? 9.99).toFixed(2)}m / ${Number(lid.front_angle_deg ?? 0).toFixed(1)}°`;
+    document.getElementById('lidarSides').textContent =
+      `${Number(lid.left_min_dist_m ?? 9.99).toFixed(2)}m / ${Number(lid.right_min_dist_m ?? 9.99).toFixed(2)}m`;
+    document.getElementById('lidarMeta').textContent =
+      `${lid.valid_points ?? 0} / ${lid.obs_slow ?? false} / ${lid.obs_stop ?? false}`;
+
+    const ult = m.ultrasonic.data || {};
+    document.getElementById('ultraDist').textContent =
+      `${Number(ult.dist_m ?? 9.99).toFixed(3)} m (${ult.dist_mm ?? 0} mm)`;
+    const uTriggered = Boolean(ult.estop_triggered);
+    const uEl = document.getElementById('ultraFlags');
+    uEl.textContent = `${Number(ult.estop_dist_m ?? 0.10).toFixed(2)}m / ${uTriggered ? '⚠ 已触发急停' : '正常'}`;
+    uEl.style.color = uTriggered ? 'var(--red)' : 'var(--green)';
+
     const fus = m.fusion.data || {};
     document.getElementById('fusEvent').textContent = `${fus.event_type || 'NONE'} (${fus.verified ?? false})`;
     document.getElementById('fusTarget').textContent =
@@ -341,12 +768,14 @@ async function pollStatus() {
 }
 
 setInterval(pollStatus, 250);
+setInterval(pollMap, 300);
 setInterval(() => {
   if (document.getElementById('camToggle').checked) {
     document.getElementById('camImg').src = '/api/frame.jpg?t=' + Date.now();
   }
 }, 500);
 pollStatus();
+pollMap();
 </script>
 </body>
 </html>
@@ -377,22 +806,31 @@ class HostControlNode(Node):
         self._trackers: Dict[str, _StreamTracker] = {
             'fsm': _StreamTracker(),
             'ir': _StreamTracker(),
+            'lidar': _StreamTracker(),
+            'ultrasonic': _StreamTracker(),
             'vision': _StreamTracker(),
             'fusion': _StreamTracker(),
+            'semantic_map': _StreamTracker(),
             'cmd_vel': _StreamTracker(),
         }
+        self._latest_map: Dict[str, Any] = {}
         self._latest_jpeg: Optional[bytes] = None
         self._bridge = CvBridge() if HAS_CV and CvBridge is not None else None
 
         # 发布器：统一交给 mission_fsm_node 仲裁
         self.fsm_cmd_pub = self.create_publisher(String, TOPIC_FSM_CMD, 10)
         self.manual_cmd_pub = self.create_publisher(String, TOPIC_MANUAL_CMD, 10)
+        self.map_cmd_pub = self.create_publisher(String, TOPIC_SEMANTIC_MAP_CMD, 10)
+        self.nav_cmd_pub = self.create_publisher(String, TOPIC_NAV_CMD, 10)
 
         # 订阅全车状态
         self.create_subscription(String, TOPIC_FSM_STATE, self._make_json_cb('fsm'), 10)
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._make_json_cb('ir'), 10)
+        self.create_subscription(String, TOPIC_LIDAR_STATE, self._make_json_cb('lidar'), 10)
+        self.create_subscription(String, TOPIC_ULTRASONIC_STATE, self._make_json_cb('ultrasonic'), 10)
         self.create_subscription(String, TOPIC_VISION_MARKER, self._make_json_cb('vision'), 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._make_json_cb('fusion'), 10)
+        self.create_subscription(String, TOPIC_SEMANTIC_MAP, self._on_semantic_map, 5)
         self.create_subscription(Twist, TOPIC_CMD_VEL, self._on_cmd_vel, 10)
         if self._bridge is not None:
             self.create_subscription(Image, TOPIC_VISION_DEBUG_IMG, self._on_debug_img, 2)
@@ -410,6 +848,24 @@ class HostControlNode(Node):
                     self._trackers[key].update(data, time.time())
 
         return _cb
+
+    def _on_semantic_map(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if not data:
+            return
+        now = time.time()
+        # /api/status 不携带庞大的地图数组，只保留简要摘要，完整地图由 /api/map 返回
+        summary = {
+            'frame': data.get('frame', ''),
+            'tf_ok': data.get('tf_ok', False),
+            'slam_ready': data.get('slam_ready', False),
+            'pose': data.get('pose', {}),
+            'line_points': len(data.get('line_pts', [])),
+            'markers': len(data.get('markers', [])),
+        }
+        with self._lock:
+            self._latest_map = data
+            self._trackers['semantic_map'].update(summary, now)
 
     def _on_cmd_vel(self, msg: Twist) -> None:
         with self._lock:
@@ -442,6 +898,10 @@ class HostControlNode(Node):
             }
         return {'ts': round(now, 3), 'modules': modules}
 
+    def get_latest_map(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._latest_map)
+
     def get_latest_jpeg(self) -> Optional[bytes]:
         with self._lock:
             return self._latest_jpeg
@@ -454,6 +914,59 @@ class HostControlNode(Node):
         msg.data = dumps_json({'cmd': cmd_u, 'ts': round(time.time(), 3)})
         self.fsm_cmd_pub.publish(msg)
         self.get_logger().info(f'[上位机指令] /fsm/cmd <- {cmd_u}')
+        return True
+
+    def _restart_slam_async(self) -> None:
+        """在后台重启 slam_toolbox，彻底清空旧地图并以当前位置重新建图。"""
+        try:
+            # 1) 独立调用 pkill 精确结束旧 slam_toolbox，避免 bash -lc 自杀
+            subprocess.run(
+                ['pkill', '-f', 'lib/slam_toolbox/sync_slam_toolbox_node'],
+                check=False,
+            )
+            time.sleep(1.0)
+            # 2) 重新拉起新的 slam_toolbox 实例
+            start_cmd = (
+                'source /opt/ros/humble/setup.bash; '
+                '[ -f /home/ubuntu/ros2_ws/install/setup.bash ] && source /home/ubuntu/ros2_ws/install/setup.bash; '
+                'CFG=/home/ubuntu/disinfect_deploy/20261226_164356/slam_disinfect.yaml; '
+                '[ -f "$CFG" ] || CFG=/home/ubuntu/ros2_ws/src/slam/config/slam.yaml; '
+                'exec ros2 run slam_toolbox sync_slam_toolbox_node --ros-args --params-file "$CFG"'
+            )
+            log_fp = open('/tmp/slam_toolbox.log', 'wb')
+            subprocess.Popen(
+                ['bash', '-lc', start_cmd],
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            self.get_logger().info('[上位机] 已重启 slam_toolbox 以重新建图')
+        except Exception as exc:  # noqa: BLE001
+            self.get_logger().error(f'重启 slam_toolbox 失败: {exc}')
+
+    def send_map_cmd(self, cmd: str) -> bool:
+        cmd_u = cmd.strip().upper()
+        if cmd_u not in {'CLEAR', 'RESET_SLAM'}:
+            return False
+        msg = String()
+        msg.data = dumps_json({'cmd': cmd_u, 'ts': round(time.time(), 3)})
+        self.map_cmd_pub.publish(msg)
+        if cmd_u == 'RESET_SLAM':
+            threading.Thread(target=self._restart_slam_async, daemon=True).start()
+        return True
+
+    def send_nav_cmd(self, body: Dict[str, Any]) -> bool:
+        cmd_u = str(body.get('cmd', '')).strip().upper()
+        if cmd_u not in {'SET_GOAL', 'START', 'STOP', 'CLEAR'}:
+            return False
+        payload: Dict[str, Any] = {'cmd': cmd_u, 'ts': round(time.time(), 3)}
+        if cmd_u == 'SET_GOAL':
+            payload['x'] = float(body.get('x', 0.0))
+            payload['y'] = float(body.get('y', 0.0))
+        msg = String()
+        msg.data = dumps_json(payload)
+        self.nav_cmd_pub.publish(msg)
+        self.get_logger().info(f'[上位机导航指令] /nav/cmd <- {payload}')
         return True
 
     def send_teleop(self, active: bool, vx: float, vy: float, wz: float) -> Dict[str, Any]:
@@ -477,7 +990,6 @@ class HostControlNode(Node):
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                # 避免高频轮询刷屏 ROS 终端
                 return
 
             def _send_json(self, code: int, data: Dict[str, Any]) -> None:
@@ -514,6 +1026,8 @@ class HostControlNode(Node):
                     self.wfile.write(body)
                 elif path == '/api/status':
                     self._send_json(200, node_ref.get_status_snapshot())
+                elif path == '/api/map':
+                    self._send_json(200, node_ref.get_latest_map())
                 elif path == '/api/frame.jpg':
                     jpg = node_ref.get_latest_jpeg()
                     if jpg is None:
@@ -538,6 +1052,17 @@ class HostControlNode(Node):
                         self._send_json(200, {'ok': True, 'cmd': cmd.upper()})
                     else:
                         self._send_json(400, {'ok': False, 'error': f'invalid cmd: {cmd}'})
+                elif path == '/api/map/cmd':
+                    cmd = str(body.get('cmd', ''))
+                    if node_ref.send_map_cmd(cmd):
+                        self._send_json(200, {'ok': True, 'cmd': cmd.upper()})
+                    else:
+                        self._send_json(400, {'ok': False, 'error': f'invalid map cmd: {cmd}'})
+                elif path == '/api/nav':
+                    if node_ref.send_nav_cmd(body):
+                        self._send_json(200, {'ok': True})
+                    else:
+                        self._send_json(400, {'ok': False, 'error': 'invalid nav cmd'})
                 elif path == '/api/teleop':
                     payload = node_ref.send_teleop(
                         active=bool(body.get('active', True)),

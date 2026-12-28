@@ -11,6 +11,8 @@ ir_line_node:
     ir_topic: "/ros_robot_controller/linefollow4ch"
     # 黑线电平极性：若压到黑胶带时模块输出 1/True，则填 1；若输出 0/False，则填 0
     black_level: 1
+    # 四路位序反转开关（false: [bit0,bit1,bit2,bit3] 对应 [L2,L1,R1,R2]；true: 反转）
+    reverse_bit_order: false
     # GPIO BCM 引脚号 [L2, L1, R1, R2]（仅 reader_mode=gpio 时生效）
     gpio_pins: [17, 27, 22, 23]
     # 采样发布频率 (Hz)
@@ -29,6 +31,30 @@ vision_marker_node:
     publish_debug_image: true
     # 连续命中确认帧数（防单帧反光误报）
     confirm_frames: 2
+
+lidar_node:
+  ros__parameters:
+    scan_topic: "/scan_raw"
+    lidar_angle_offset_deg: 0.0
+    lidar_ccw_positive: true
+    front_half_angle_deg: 25.0
+    side_sector_min_deg: 25.0
+    side_sector_max_deg: 75.0
+    obs_slow_dist_m: 0.55
+    obs_stop_dist_m: 0.30
+    scan_timeout_sec: 1.0
+    publish_rate_hz: 15.0
+
+ultrasonic_node:
+  ros__parameters:
+    ultrasonic_topic: "/ros_robot_controller/ultrasonic"
+    min_dist_m: 0.02
+    max_dist_m: 4.0
+    # 纯近距防撞急停阈值（默认 10cm，连续 2 帧命中触发急停）
+    estop_dist_m: 0.10
+    estop_confirm_frames: 2
+    timeout_sec: 1.0
+    publish_rate_hz: 15.0
 
 perception_fusion_node:
   ros__parameters:
@@ -86,6 +112,10 @@ mission_fsm_node:
     # 遇障减速/停车距离（与 fusion 保持一致）
     obs_slow_dist_m: 0.55
     obs_stop_dist_m: 0.30
+    # 超声波近距防撞急停保险开关（暂置 false，避免超声波噪声误触发）
+    enable_ultrasonic_estop: false
+    # 消杀点/终点自动触发开关（暂置 false，待与老师确认具体目标形式后再开启）
+    enable_marker_disinfect: false
     # 进阶：麦轮横向绕障开关（false=遇障黄灯待命直至移除；true=停等超时后麦轮侧移绕障）
     enable_obstacle_detour: false
     obs_detour_wait_sec: 2.5
@@ -100,8 +130,8 @@ mission_fsm_node:
     control_rate_hz: 20.0
     # 上电后是否自动进入 LINE_FOLLOW（调试阶段建议 false，或发 /fsm/cmd START 启动）
     auto_start: false
-    # 板载 RGB 灯珠索引（默认控制 0 和 1 两颗灯珠）
-    rgb_indices: [0, 1]
+    # 板载 RGB 灯珠索引（MentorPi 驱动为 1-indexed，默认控制 1 和 2 两颗灯珠）
+    rgb_indices: [1, 2]
 
 debug_monitor_node:
   ros__parameters:
@@ -136,3 +166,40 @@ web_dashboard_node:
     log_interval_sec: 0.1
     # 预留 Web 服务端口
     web_port: 8080
+
+semantic_map_node:
+  ros__parameters:
+    map_topic: "/map"
+    scan_topic: "/scan_raw"
+    map_frame: "map"
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    lidar_angle_offset_deg: 0.0
+    lidar_ccw_positive: true
+    ir_sensor_offset_x_m: 0.10
+    ir_lateral_scale_m: 0.035
+    track_min_step_m: 0.025
+    max_track_points: 1200
+    marker_merge_dist_m: 0.35
+    # 综合地图消杀点/终点自动标注开关（暂置 false，仅保留接口）
+    enable_marker_mapping: false
+    scan_downsample_step: 2
+    publish_rate_hz: 4.0
+
+astar_nav_node:
+  ros__parameters:
+    map_topic: "/map"
+    map_frame: "map"
+    odom_frame: "odom"
+    base_frame: "base_footprint"
+    # 车体障碍膨胀半径 (m)
+    inflation_radius_m: 0.16
+    occ_threshold: 50
+    allow_unknown: true
+    # 前瞻点距离与到达判定半径 (m)
+    lookahead_dist_m: 0.22
+    goal_tolerance_m: 0.12
+    max_linear_x: 0.18
+    max_angular_z: 0.85
+    replan_interval_sec: 2.0
+    control_rate_hz: 10.0

@@ -1,0 +1,381 @@
+"""综合语义地图融合节点（semantic_map_node）。
+
+职责：
+1. 订阅 slam_toolbox 发布的 2D 激光 SLAM 占据栅格地图 (/map) 与 TF 位姿 (map -> base_footprint，
+   若 SLAM 尚未就绪则自动回退至 odom -> base_footprint)。
+2. 在统一世界坐标系下叠加：
+   - 激光 SLAM 占据栅格底图（压缩为轻量 PNG base64 供上位机 Canvas 实时渲染）；
+   - 当前帧激光雷达障碍物点云 (/scan_raw)；
+   - 4 路红外循迹实时识别的黑线轨迹 (/ir_line/state，结合偏差 err 补偿横向偏移)；
+   - 视觉+雷达校核确认的消杀点与终点地标 (/fusion/event + /fsm/state 消杀状态)。
+3. 以 4Hz 发布紧凑 JSON 到 /semantic_map/state，供 8088 上位机实时可视化调试。
+"""
+
+import base64
+import math
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import rclpy
+from nav_msgs.msg import OccupancyGrid
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from disinfect_car.topics import (
+    EVENT_DISINFECT_TARGET,
+    EVENT_FINISH_TARGET,
+    STATE_DISINFECTING,
+    TOPIC_FSM_STATE,
+    TOPIC_FUSION_EVENT,
+    TOPIC_IR_LINE_STATE,
+    TOPIC_NAV_STATE,
+    TOPIC_SCAN_RAW,
+    TOPIC_SEMANTIC_MAP,
+    TOPIC_SEMANTIC_MAP_CMD,
+    TOPIC_SLAM_MAP,
+    dumps_json,
+    loads_json,
+)
+
+try:
+    import cv2
+
+    HAS_CV2 = True
+except ImportError:
+    cv2 = None
+    HAS_CV2 = False
+
+
+def _quat_to_yaw(z: float, w: float, x: float = 0.0, y: float = 0.0) -> float:
+    """从四元数提取偏航角 yaw（弧度）。"""
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _normalize_deg(angle_deg: float) -> float:
+    while angle_deg >= 180.0:
+        angle_deg -= 360.0
+    while angle_deg < -180.0:
+        angle_deg += 360.0
+    return angle_deg
+
+
+class SemanticMapNode(Node):
+    """2D 激光 SLAM + 黑线轨迹 + 障碍物 + 消杀点 综合地图融合节点。"""
+
+    def __init__(self) -> None:
+        super().__init__('semantic_map_node')
+
+        self.declare_parameter('map_topic', TOPIC_SLAM_MAP)
+        self.declare_parameter('scan_topic', TOPIC_SCAN_RAW)
+        self.declare_parameter('map_frame', 'map')
+        self.declare_parameter('odom_frame', 'odom')
+        self.declare_parameter('base_frame', 'base_footprint')
+        self.declare_parameter('lidar_angle_offset_deg', 0.0)
+        self.declare_parameter('lidar_ccw_positive', True)
+        self.declare_parameter('ir_sensor_offset_x_m', 0.10)
+        self.declare_parameter('ir_lateral_scale_m', 0.035)
+        self.declare_parameter('track_min_step_m', 0.025)
+        self.declare_parameter('max_track_points', 1200)
+        self.declare_parameter('marker_merge_dist_m', 0.35)
+        self.declare_parameter('enable_marker_mapping', False)
+        self.declare_parameter('scan_downsample_step', 2)
+        self.declare_parameter('publish_rate_hz', 4.0)
+
+        self.map_topic = str(self.get_parameter('map_topic').value)
+        self.scan_topic = str(self.get_parameter('scan_topic').value)
+        self.map_frame = str(self.get_parameter('map_frame').value)
+        self.odom_frame = str(self.get_parameter('odom_frame').value)
+        self.base_frame = str(self.get_parameter('base_frame').value)
+        self.lidar_offset_deg = float(self.get_parameter('lidar_angle_offset_deg').value)
+        self.lidar_ccw_positive = bool(self.get_parameter('lidar_ccw_positive').value)
+        self.ir_offset_x = float(self.get_parameter('ir_sensor_offset_x_m').value)
+        self.ir_lat_scale = float(self.get_parameter('ir_lateral_scale_m').value)
+        self.track_min_step = float(self.get_parameter('track_min_step_m').value)
+        self.max_track_pts = int(self.get_parameter('max_track_points').value)
+        self.marker_merge_dist = float(self.get_parameter('marker_merge_dist_m').value)
+        self.enable_marker_mapping = bool(self.get_parameter('enable_marker_mapping').value)
+        self.scan_step = max(1, int(self.get_parameter('scan_downsample_step').value))
+
+        # TF 监听
+        self._tf_buffer = Buffer(cache_time=Duration(seconds=10.0))
+        self._tf_listener = TransformListener(self._tf_buffer, self)
+
+        # 内部状态缓存
+        self._grid_meta: Optional[Dict[str, Any]] = None
+        self._grid_png_b64: str = ''
+        self._grid_seq: int = 0
+        self._last_scan: Optional[LaserScan] = None
+        self._last_scan_ts: float = 0.0
+        self._ir_data: Dict[str, Any] = {}
+        self._ir_ts: float = 0.0
+        self._fsm_data: Dict[str, Any] = {}
+        self._fusion_data: Dict[str, Any] = {}
+        self._nav_data: Dict[str, Any] = {}
+
+        # 语义历史缓存
+        self._robot_path: List[List[float]] = []
+        self._line_pts: List[List[Any]] = []  # [x, y, on_line(1/0)]
+        self._markers: List[Dict[str, Any]] = []
+        self._next_marker_id = 1
+        self._prev_fsm_state = ''
+
+        # /map 订阅（兼容 TRANSIENT_LOCAL 与 VOLATILE）
+        map_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.create_subscription(OccupancyGrid, self.map_topic, self._on_map, map_qos)
+        self.create_subscription(
+            LaserScan, self.scan_topic, self._on_scan, qos_profile_sensor_data
+        )
+        self.create_subscription(String, TOPIC_IR_LINE_STATE, self._on_ir, 10)
+        self.create_subscription(String, TOPIC_FUSION_EVENT, self._on_fusion, 10)
+        self.create_subscription(String, TOPIC_FSM_STATE, self._on_fsm, 10)
+        self.create_subscription(String, TOPIC_NAV_STATE, self._on_nav, 10)
+        self.create_subscription(String, TOPIC_SEMANTIC_MAP_CMD, self._on_cmd, 10)
+
+        self.pub = self.create_publisher(String, TOPIC_SEMANTIC_MAP, 10)
+
+        rate = max(1.0, float(self.get_parameter('publish_rate_hz').value))
+        self.timer = self.create_timer(1.0 / rate, self._on_timer)
+        self.get_logger().info(
+            f'semantic_map_node 已启动 | map={self.map_topic} | frames={self.map_frame}/{self.odom_frame}->{self.base_frame}'
+        )
+
+    def _on_map(self, msg: OccupancyGrid) -> None:
+        w = int(msg.info.width)
+        h = int(msg.info.height)
+        if w <= 0 or h <= 0 or len(msg.data) < w * h:
+            return
+
+        res = float(msg.info.resolution)
+        ox = float(msg.info.origin.position.x)
+        oy = float(msg.info.origin.position.y)
+
+        if HAS_CV2 and cv2 is not None:
+            raw = np.asarray(msg.data, dtype=np.int8).reshape((h, w))
+            # 渲染为彩色 RGBA/BGR 栅格：未知=深灰蓝，空地=浅灰白，障碍物=深红/黑
+            img = np.empty((h, w, 3), dtype=np.uint8)
+            img[:, :] = (42, 30, 22)  # BGR: 未知区域深 slate
+            free_mask = (raw >= 0) & (raw < 45)
+            occ_mask = raw >= 50
+            mid_mask = (raw >= 45) & (raw < 50)
+            img[free_mask] = (232, 224, 215)  # 空地亮色
+            img[mid_mask] = (140, 140, 140)
+            img[occ_mask] = (68, 68, 239)     # 障碍物醒目红
+            # OccupancyGrid 行 0 在地图最下方，翻转使图像顶部为 +y
+            img = np.flipud(img)
+            ok, buf = cv2.imencode('.png', img, [int(cv2.IMWRITE_PNG_COMPRESSION), 6])
+            if ok:
+                self._grid_png_b64 = base64.b64encode(buf.tobytes()).decode('ascii')
+
+        self._grid_seq += 1
+        self._grid_meta = {
+            'seq': self._grid_seq,
+            'width': w,
+            'height': h,
+            'resolution': round(res, 4),
+            'origin_x': round(ox, 3),
+            'origin_y': round(oy, 3),
+        }
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        self._last_scan = msg
+        self._last_scan_ts = time.time()
+
+    def _on_ir(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self._ir_data = data
+            self._ir_ts = time.time()
+
+    def _on_fusion(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self._fusion_data = data
+
+    def _on_fsm(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self._fsm_data = data
+
+    def _on_nav(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self._nav_data = data
+
+    def _on_cmd(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        cmd = str(data.get('cmd', '')).upper()
+        if cmd == 'CLEAR':
+            self._robot_path.clear()
+            self._line_pts.clear()
+            self._markers.clear()
+            self._next_marker_id = 1
+            self.get_logger().info('[综合地图] 已清空历史轨迹与语义标记')
+        elif cmd == 'RESET_SLAM':
+            self._grid_meta = None
+            self._grid_png_b64 = ''
+            self._grid_seq += 1
+            self._robot_path.clear()
+            self._line_pts.clear()
+            self._markers.clear()
+            self._next_marker_id = 1
+            self.get_logger().info('[综合地图] 已清空 SLAM 栅格缓存与历史轨迹，等待重新建图')
+
+    def _lookup_pose(self) -> Tuple[str, float, float, float, bool]:
+        """优先获取 map->base_footprint，不可用时回退 odom->base_footprint。"""
+        for target in (self.map_frame, self.odom_frame):
+            try:
+                tf = self._tf_buffer.lookup_transform(
+                    target, self.base_frame, Time(), timeout=Duration(seconds=0.05)
+                )
+                tx = float(tf.transform.translation.x)
+                ty = float(tf.transform.translation.y)
+                q = tf.transform.rotation
+                yaw = _quat_to_yaw(q.z, q.w, q.x, q.y)
+                return target, tx, ty, yaw, True
+            except TransformException:
+                continue
+        return self.odom_frame, 0.0, 0.0, 0.0, False
+
+    def _record_tracks(self, x: float, y: float, yaw: float, now: float) -> None:
+        # 1) 小车轨迹
+        if (
+            not self._robot_path
+            or math.hypot(x - self._robot_path[-1][0], y - self._robot_path[-1][1]) >= self.track_min_step
+        ):
+            self._robot_path.append([round(x, 3), round(y, 3)])
+            if len(self._robot_path) > self.max_track_pts:
+                self._robot_path = self._robot_path[-self.max_track_pts:]
+
+        # 2) 红外黑线世界坐标投影
+        if (now - self._ir_ts) <= 1.0 and self._ir_data:
+            is_lost = bool(self._ir_data.get('is_lost', False))
+            err = float(self._ir_data.get('err', 0.0))
+            # err 左负右正；在车体坐标系(前+x, 左+y)中，黑线在左侧则 y 为正 -> y_local = -err * scale
+            lx_local = self.ir_offset_x
+            ly_local = -err * self.ir_lat_scale if not is_lost else 0.0
+            cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+            wx = x + lx_local * cos_y - ly_local * sin_y
+            wy = y + lx_local * sin_y + ly_local * cos_y
+            on_line = 0 if is_lost else 1
+            if (
+                not self._line_pts
+                or math.hypot(wx - self._line_pts[-1][0], wy - self._line_pts[-1][1]) >= self.track_min_step
+            ):
+                self._line_pts.append([round(wx, 3), round(wy, 3), on_line])
+                if len(self._line_pts) > self.max_track_pts:
+                    self._line_pts = self._line_pts[-self.max_track_pts:]
+
+    def add_semantic_marker(
+        self, mtype: str, x: float, y: float, status: str = 'PENDING'
+    ) -> Dict[str, Any]:
+        """预留语义地标写入接口（待老师确认消杀点/终点判定规则后调用）。"""
+        for m in self._markers:
+            if m['type'] == mtype and math.hypot(x - m['x'], y - m['y']) <= self.marker_merge_dist:
+                m['x'] = round(0.7 * m['x'] + 0.3 * x, 3)
+                m['y'] = round(0.7 * m['y'] + 0.3 * y, 3)
+                if status == 'DONE':
+                    m['status'] = 'DONE'
+                return m
+        item = {
+            'id': self._next_marker_id,
+            'type': mtype,
+            'x': round(x, 3),
+            'y': round(y, 3),
+            'status': status,
+        }
+        self._markers.append(item)
+        self._next_marker_id += 1
+        return item
+
+    def _update_markers(self, x: float, y: float, yaw: float) -> None:
+        """语义地标判定钩子（当前默认关闭，保留接口待后续接入具体识别规则）。"""
+        if not self.enable_marker_mapping:
+            return
+        # TODO: 确认消杀目标形式（墙面标记 / 彩色小球 / 符号牌）后在此调用 self.add_semantic_marker(...)
+        return
+
+    def _project_scan(self, x: float, y: float, yaw: float, now: float) -> List[List[float]]:
+        if self._last_scan is None or (now - self._last_scan_ts) > 1.5:
+            return []
+        scan = self._last_scan
+        r_min = max(0.05, float(scan.range_min))
+        r_max = min(5.0, float(scan.range_max) if scan.range_max > r_min else 5.0)
+        pts: List[List[float]] = []
+        for idx in range(0, len(scan.ranges), self.scan_step):
+            dist = scan.ranges[idx]
+            if not math.isfinite(dist) or dist <= r_min or dist >= r_max:
+                continue
+            raw_deg = math.degrees(scan.angle_min + idx * scan.angle_increment)
+            aligned_deg = _normalize_deg(raw_deg + self.lidar_offset_deg)
+            # 转为标准 REP-103 逆时针角（左正右负）
+            ccw_rad = math.radians(aligned_deg if self.lidar_ccw_positive else -aligned_deg)
+            world_ang = yaw + ccw_rad
+            pts.append([round(x + dist * math.cos(world_ang), 3), round(y + dist * math.sin(world_ang), 3)])
+        return pts
+
+    def _on_timer(self) -> None:
+        now = time.time()
+        frame, x, y, yaw, tf_ok = self._lookup_pose()
+        if tf_ok:
+            self._record_tracks(x, y, yaw, now)
+            self._update_markers(x, y, yaw)
+        scan_pts = self._project_scan(x, y, yaw, now) if tf_ok else []
+
+        payload = {
+            'frame': frame,
+            'tf_ok': tf_ok,
+            'slam_ready': self._grid_meta is not None,
+            'pose': {
+                'x': round(x, 3),
+                'y': round(y, 3),
+                'yaw_deg': round(math.degrees(yaw), 1),
+                'state': str(self._fsm_data.get('state', 'IDLE')),
+                'led': str(self._fsm_data.get('led', 'OFF')),
+            },
+            'grid': self._grid_meta,
+            'grid_png_b64': self._grid_png_b64,
+            'scan_pts': scan_pts,
+            'robot_path': self._robot_path,
+            'line_pts': self._line_pts,
+            'markers': self._markers,
+            'nav': {
+                'status': self._nav_data.get('status', 'IDLE'),
+                'active': bool(self._nav_data.get('active', False)),
+                'message': self._nav_data.get('message', ''),
+                'goal': self._nav_data.get('goal', None),
+                'dist_to_goal_m': self._nav_data.get('dist_to_goal_m', 0.0),
+                'path': self._nav_data.get('path', []),
+            },
+            'ts': round(now, 3),
+        }
+        msg = String()
+        msg.data = dumps_json(payload)
+        self.pub.publish(msg)
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = SemanticMapNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -21,6 +21,8 @@ from disinfect_car.topics import (
     CMD_ESTOP,
     CMD_MANUAL_OFF,
     CMD_MANUAL_ON,
+    CMD_NAV_START,
+    CMD_NAV_STOP,
     CMD_RESET,
     CMD_START,
     EVENT_DISINFECT_TARGET,
@@ -28,6 +30,7 @@ from disinfect_car.topics import (
     EVENT_NONE,
     EVENT_OBSTACLE,
     LED_COLOR_MAP,
+    STATE_AUTO_NAV,
     STATE_CROSS_PASS,
     STATE_DISINFECTING,
     STATE_FAULT_STOP,
@@ -44,8 +47,10 @@ from disinfect_car.topics import (
     TOPIC_FUSION_EVENT,
     TOPIC_IR_LINE_STATE,
     TOPIC_MANUAL_CMD,
+    TOPIC_NAV_VEL,
     TOPIC_SET_BUZZER,
     TOPIC_SET_RGB,
+    TOPIC_ULTRASONIC_STATE,
     dumps_json,
     loads_json,
 )
@@ -86,6 +91,8 @@ class MissionFsmNode(Node):
         self.declare_parameter('disinfect_goal', 3)
         self.declare_parameter('obs_slow_dist_m', 0.55)
         self.declare_parameter('obs_stop_dist_m', 0.30)
+        self.declare_parameter('enable_ultrasonic_estop', True)
+        self.declare_parameter('enable_marker_disinfect', False)
         self.declare_parameter('enable_obstacle_detour', False)
         self.declare_parameter('obs_detour_wait_sec', 2.5)
         self.declare_parameter('obs_detour_lateral_speed', 0.12)
@@ -116,6 +123,8 @@ class MissionFsmNode(Node):
         self.disinfect_goal = int(self.get_parameter('disinfect_goal').value)
         self.obs_slow_dist = float(self.get_parameter('obs_slow_dist_m').value)
         self.obs_stop_dist = float(self.get_parameter('obs_stop_dist_m').value)
+        self.enable_ultrasonic_estop = bool(self.get_parameter('enable_ultrasonic_estop').value)
+        self.enable_marker_disinfect = bool(self.get_parameter('enable_marker_disinfect').value)
         self.enable_detour = bool(self.get_parameter('enable_obstacle_detour').value)
         self.detour_wait_sec = float(self.get_parameter('obs_detour_wait_sec').value)
         self.detour_vy = float(self.get_parameter('obs_detour_lateral_speed').value)
@@ -140,10 +149,14 @@ class MissionFsmNode(Node):
             'left_min_dist_m': 9.99,
             'right_min_dist_m': 9.99,
         }
+        self.ultra_data: Dict = {}
         self._last_ir_rx = 0.0
         self._last_fusion_rx = 0.0
+        self._last_ultra_rx = 0.0
         self._manual_vel = (0.0, 0.0, 0.0)
         self._last_manual_rx = 0.0
+        self._nav_vel = (0.0, 0.0, 0.0)
+        self._last_nav_rx = 0.0
 
         self._last_err = 0.0
         self._err_integral = 0.0
@@ -166,8 +179,10 @@ class MissionFsmNode(Node):
 
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._on_ir, 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._on_fusion, 10)
+        self.create_subscription(String, TOPIC_ULTRASONIC_STATE, self._on_ultrasonic, 10)
         self.create_subscription(String, TOPIC_FSM_CMD, self._on_cmd, 10)
         self.create_subscription(String, TOPIC_MANUAL_CMD, self._on_manual_cmd, 10)
+        self.create_subscription(String, TOPIC_NAV_VEL, self._on_nav_vel, 10)
 
         rate = max(1.0, float(self.get_parameter('control_rate_hz').value))
         self.dt = 1.0 / rate
@@ -187,6 +202,12 @@ class MissionFsmNode(Node):
         if data:
             self.fusion_data = data
             self._last_fusion_rx = time.time()
+
+    def _on_ultrasonic(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self.ultra_data = data
+            self._last_ultra_rx = time.time()
 
     def _on_cmd(self, msg: String) -> None:
         data = loads_json(msg.data)
@@ -218,6 +239,18 @@ class MissionFsmNode(Node):
                 self._manual_vel = (0.0, 0.0, 0.0)
                 self.state = STATE_IDLE
                 self.get_logger().info('收到 MANUAL_OFF，退出遥控模式回到 IDLE')
+        elif cmd == CMD_NAV_START:
+            if not self._estop_latched:
+                self.fault_reason = ''
+                self._nav_vel = (0.0, 0.0, 0.0)
+                self._last_nav_rx = time.time()
+                self.state = STATE_AUTO_NAV
+                self.get_logger().info('收到 NAV_START，进入 A* 自动导航模式 (AUTO_NAV)')
+        elif cmd == CMD_NAV_STOP:
+            if self.state == STATE_AUTO_NAV:
+                self._nav_vel = (0.0, 0.0, 0.0)
+                self.state = STATE_IDLE
+                self.get_logger().info('收到 NAV_STOP，结束 A* 导航回到 IDLE')
         elif cmd == CMD_RESET:
             self._estop_latched = False
             self.fault_reason = ''
@@ -254,6 +287,21 @@ class MissionFsmNode(Node):
             self.fault_reason = ''
             self.state = STATE_MANUAL
             self.get_logger().info('收到上位机遥控指令，自动切换至 MANUAL 模式（蓝灯）')
+
+    def _on_nav_vel(self, msg: String) -> None:
+        """接收 A* 自动导航速度，由主控单出口限幅与防撞急停仲裁。"""
+        data = loads_json(msg.data)
+        if not data or self._estop_latched:
+            return
+        active = bool(data.get('active', False))
+        if not active:
+            self._nav_vel = (0.0, 0.0, 0.0)
+            return
+        vx = max(-self.manual_max_vx, min(self.manual_max_vx, float(data.get('linear_x', 0.0))))
+        vy = max(-self.manual_max_vy, min(self.manual_max_vy, float(data.get('linear_y', 0.0))))
+        wz = max(-self.manual_max_wz, min(self.manual_max_wz, float(data.get('angular_z', 0.0))))
+        self._nav_vel = (vx, vy, wz)
+        self._last_nav_rx = time.time()
 
     def _set_led(self, color_name: str) -> None:
         self.led_color = color_name
@@ -308,6 +356,13 @@ class MissionFsmNode(Node):
         now = time.time()
         ir_fresh = self._last_ir_rx > 0.0 and (now - self._last_ir_rx) <= self.sensor_timeout
         fusion_fresh = self._last_fusion_rx > 0.0 and (now - self._last_fusion_rx) <= self.sensor_timeout
+        ultra_fresh = self._last_ultra_rx > 0.0 and (now - self._last_ultra_rx) <= self.sensor_timeout
+        ultra_estop = bool(
+            self.enable_ultrasonic_estop
+            and ultra_fresh
+            and self.ultra_data.get('estop_triggered', False)
+        )
+        ultra_dist = float(self.ultra_data.get('dist_m', 9.99)) if ultra_fresh else 9.99
 
         err = float(self.ir_data.get('err', 0.0))
         ir_bits = str(self.ir_data.get('bits', '0110'))
@@ -329,6 +384,20 @@ class MissionFsmNode(Node):
             self._set_led('BLUE')
             if (now - self._last_manual_rx) <= self.manual_timeout:
                 vx, vy, wz = self._manual_vel
+                if ultra_estop and vx > 0.0:
+                    vx = 0.0
+            else:
+                vx, vy, wz = 0.0, 0.0, 0.0
+        # ---- A* 自动导航至目标点模式（保留超声波 10cm 急停防撞保护） ----
+        elif self.state == STATE_AUTO_NAV:
+            if ultra_estop:
+                self._trigger_fault(f'ULTRASONIC_ESTOP({ultra_dist:.2f}m)')
+                self._publish_cmd_vel(0.0, 0.0, 0.0)
+                self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
+                return
+            self._set_led('GREEN')
+            if (now - self._last_nav_rx) <= self.manual_timeout:
+                vx, vy, wz = self._nav_vel
             else:
                 vx, vy, wz = 0.0, 0.0, 0.0
         # ---- 待机与完工态 ----
@@ -360,6 +429,13 @@ class MissionFsmNode(Node):
                 vy = self._detour_dir * self.detour_vy
                 wz = 0.0
         else:
+            # 超声波近距防撞急停保险（默认 < 10cm 立即 P1 急停防撞）
+            if ultra_estop:
+                self._trigger_fault(f'ULTRASONIC_ESTOP({ultra_dist:.2f}m)')
+                self._publish_cmd_vel(0.0, 0.0, 0.0)
+                self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
+                return
+
             # 传感器看门狗：已收到过红外数据后若断流超时，立即 P1 安全停车
             if self.enable_watchdog and self._last_ir_rx > 0.0 and not ir_fresh:
                 self._trigger_fault('IR_TIMEOUT')
@@ -379,9 +455,10 @@ class MissionFsmNode(Node):
             else:
                 self._lost_since = 0.0
 
-            # P2 触发：校核到消杀立牌且不在冷却期
+            # P2 触发：校核到消杀立牌且不在冷却期（当前默认关闭，待确定目标判定规则后启用）
             if (
-                ev_verified
+                self.enable_marker_disinfect
+                and ev_verified
                 and ev_type == EVENT_DISINFECT_TARGET
                 and ev_dist <= self.marker_stop_dist
                 and now >= self._cooldown_until
@@ -393,9 +470,10 @@ class MissionFsmNode(Node):
                 self._beep(1000, 0.2, 0.1, 1)
                 self.get_logger().info(f'到达消杀点 dist={ev_dist:.2f}m，停车延时 {self.disinfect_sec}s')
 
-            # P5 触发：消杀点数达标 + 校核到终点立牌
+            # P5 触发：消杀点数达标 + 校核到终点立牌（当前默认关闭，待确定目标判定规则后启用）
             elif (
-                ev_verified
+                self.enable_marker_disinfect
+                and ev_verified
                 and ev_type == EVENT_FINISH_TARGET
                 and self.disinfect_done >= self.disinfect_goal
                 and ev_dist <= self.marker_stop_dist

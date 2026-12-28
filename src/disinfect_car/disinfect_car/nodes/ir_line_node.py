@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt8
 
 from disinfect_car.topics import TOPIC_IR_HARDWARE, TOPIC_IR_LINE_STATE, dumps_json
 
@@ -51,6 +51,7 @@ class IrLineNode(Node):
         self.declare_parameter('reader_mode', 'ros_topic')
         self.declare_parameter('ir_topic', TOPIC_IR_HARDWARE)
         self.declare_parameter('black_level', 1)
+        self.declare_parameter('reverse_bit_order', False)
         self.declare_parameter('gpio_pins', [17, 27, 22, 23])
         self.declare_parameter('publish_rate_hz', 30.0)
         self.declare_parameter('cross_confirm_frames', 3)
@@ -59,6 +60,7 @@ class IrLineNode(Node):
         self.reader_mode = str(self.get_parameter('reader_mode').value).lower()
         self.ir_topic = str(self.get_parameter('ir_topic').value)
         self.black_level = int(self.get_parameter('black_level').value)
+        self.reverse_bit_order = bool(self.get_parameter('reverse_bit_order').value)
         self.gpio_pins: List[int] = list(self.get_parameter('gpio_pins').value)
         self.cross_confirm = int(self.get_parameter('cross_confirm_frames').value)
         self.lost_confirm = int(self.get_parameter('lost_confirm_frames').value)
@@ -88,11 +90,12 @@ class IrLineNode(Node):
                 self._ir_sub = self.create_subscription(
                     LineFollow4CHState, self.ir_topic, self._on_hw_ir, 10
                 )
-                self.get_logger().info(f'已订阅 MentorPi 4 路红外话题: {self.ir_topic}')
+                self.get_logger().info(f'已订阅 MentorPi 4 路红外话题(LineFollow4CHState): {self.ir_topic}')
                 return
-            self.get_logger().error(
-                '未找到 ros_robot_controller_msgs.msg.LineFollow4CHState；不发布模拟数据，等待硬件接口核查'
+            self._ir_sub = self.create_subscription(
+                UInt8, self.ir_topic, self._on_hw_ir_u8, 10
             )
+            self.get_logger().info(f'已订阅 MentorPi 4 路红外话题(UInt8 bitmask): {self.ir_topic}')
             return
 
         if self.reader_mode == 'gpio':
@@ -110,6 +113,16 @@ class IrLineNode(Node):
 
         if self.reader_mode == 'i2c':
             self.get_logger().error('I2C 驱动未配置，不发布数据')
+
+    def _on_hw_ir_u8(self, msg: UInt8) -> None:
+        """接收 STM32 透传的 /ros_robot_controller/linefollow4ch（UInt8 低4位掩码）。"""
+        mask = int(msg.data) & 0x0F
+        raw = [(mask >> i) & 1 for i in range(4)]
+        if self.reverse_bit_order:
+            raw.reverse()
+        norm = ['1' if val == self.black_level else '0' for val in raw]
+        self._hw_bits = ''.join(norm)
+        self._last_hw_ts = time.time()
 
     def _on_hw_ir(self, msg: object) -> None:
         """接收 MentorPi 底层 /ros_robot_controller/linefollow4ch 四路红外状态。"""

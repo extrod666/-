@@ -11,18 +11,27 @@ TOPIC_CMD_VEL = '/controller/cmd_vel'
 TOPIC_SCAN_RAW = '/scan_raw'
 TOPIC_CAMERA_DEFAULT = '/ascamera/camera_publisher/rgb0/image'
 TOPIC_IR_HARDWARE = '/ros_robot_controller/linefollow4ch'
+TOPIC_ULTRASONIC_HARDWARE = '/ros_robot_controller/ultrasonic'
 TOPIC_SET_RGB = 'ros_robot_controller/set_rgb'
 TOPIC_SET_BUZZER = 'ros_robot_controller/set_buzzer'
 
 # ---------- 小组自研内部 Topic ----------
-TOPIC_IR_LINE_STATE = '/ir_line/state'        # 板块 A -> 板块 D
-TOPIC_VISION_MARKER = '/vision/marker'        # 板块 B -> 板块 C
-TOPIC_VISION_DEBUG_IMG = '/vision/image_result'  # 板块 B -> Web 监控
-TOPIC_FUSION_EVENT = '/fusion/event'          # 板块 C -> 板块 D
-TOPIC_FSM_STATE = '/fsm/state'                # 板块 D -> Web / CSV 日志 / 调试节点
+TOPIC_IR_LINE_STATE = '/ir_line/state'          # 4 路红外独立节点 -> FSM / 上位机
+TOPIC_LIDAR_STATE = '/lidar/state'              # 激光雷达独立节点 -> 融合 / 上位机
+TOPIC_ULTRASONIC_STATE = '/ultrasonic/state'    # 超声波独立节点 -> 融合 / 上位机
+TOPIC_VISION_MARKER = '/vision/marker'          # 视觉独立节点 -> 融合 / 上位机
+TOPIC_VISION_DEBUG_IMG = '/vision/image_result'  # 视觉独立节点 -> 上位机实时画面
+TOPIC_FUSION_EVENT = '/fusion/event'            # 融合校核节点 -> FSM / 上位机
+TOPIC_FSM_STATE = '/fsm/state'                  # 状态机 -> Web / CSV 日志 / 调试节点
 TOPIC_FSM_CMD = '/fsm/cmd'                    # Web / 上位机 -> 板块 D
 TOPIC_MANUAL_CMD = '/host/manual_cmd'         # 上位机遥控速度 -> 板块 D（单出口仲裁）
 TOPIC_DEBUG_SUMMARY = '/debug/summary'        # 调试节点 -> 全局健康汇总
+TOPIC_SLAM_MAP = '/map'                       # slam_toolbox 实时 2D 占据栅格地图
+TOPIC_SEMANTIC_MAP = '/semantic_map/state'    # 综合语义地图节点 -> 上位机可视化
+TOPIC_SEMANTIC_MAP_CMD = '/semantic_map/cmd'  # 上位机 -> 综合语义地图清空/控制指令
+TOPIC_NAV_CMD = '/nav/cmd'                    # 上位机 -> A* 导航节点（设目标/启动/停止）
+TOPIC_NAV_STATE = '/nav/state'                # A* 导航节点 -> 综合地图/上位机（目标点与路径）
+TOPIC_NAV_VEL = '/nav/cmd_vel'                # A* 导航节点 -> FSM（单出口安全仲裁）
 
 # ---------- 视觉标识类别 ----------
 MARKER_NONE = 'NONE'
@@ -38,6 +47,7 @@ EVENT_FINISH_TARGET = 'FINISH_TARGET'
 # ---------- FSM 状态枚举（优先级：P1 > P2 > P3 > P4 > P5） ----------
 STATE_IDLE = 'IDLE'
 STATE_MANUAL = 'MANUAL'             # 蓝灯：上位机手动遥控模式
+STATE_AUTO_NAV = 'AUTO_NAV'         # 蓝/绿灯：A* 自动导航至目标点模式
 STATE_LINE_FOLLOW = 'LINE_FOLLOW'   # P4 绿灯：PID 差速循迹
 STATE_CROSS_PASS = 'CROSS_PASS'     # P4 绿灯：路口直行保持
 STATE_OBS_SLOW = 'OBS_SLOW'         # P3 黄灯：远距减速
@@ -53,13 +63,15 @@ CMD_ESTOP = 'ESTOP'
 CMD_RESET = 'RESET'
 CMD_MANUAL_ON = 'MANUAL_ON'
 CMD_MANUAL_OFF = 'MANUAL_OFF'
+CMD_NAV_START = 'NAV_START'
+CMD_NAV_STOP = 'NAV_STOP'
 
-# ---------- 三色 LED RGB 配色 ----------
+# ---------- 三色 LED RGB 配色（低亮度防干扰摄像头色彩） ----------
 LED_COLOR_MAP: Dict[str, Tuple[int, int, int]] = {
-    'GREEN': (0, 255, 0),
-    'YELLOW': (255, 180, 0),
-    'RED': (255, 0, 0),
-    'BLUE': (0, 120, 255),
+    'GREEN': (0, 35, 0),
+    'YELLOW': (40, 28, 0),
+    'RED': (40, 0, 0),
+    'BLUE': (0, 12, 28),
     'OFF': (0, 0, 0),
 }
 
