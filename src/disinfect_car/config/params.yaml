@@ -188,7 +188,8 @@ semantic_map_node:
 
 astar_nav_node:
   ros__parameters:
-    map_topic: "/map"
+    # 订阅经激光射线实时擦除与注入后的动态融合栅格，保证与上位机地图所见即所得
+    map_topic: "/semantic_map/grid"
     map_frame: "map"
     odom_frame: "odom"
     base_frame: "base_footprint"

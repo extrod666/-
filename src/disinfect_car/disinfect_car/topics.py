@@ -27,6 +27,7 @@ TOPIC_FSM_CMD = '/fsm/cmd'                    # Web / 上位机 -> 板块 D
 TOPIC_MANUAL_CMD = '/host/manual_cmd'         # 上位机遥控速度 -> 板块 D（单出口仲裁）
 TOPIC_DEBUG_SUMMARY = '/debug/summary'        # 调试节点 -> 全局健康汇总
 TOPIC_SLAM_MAP = '/map'                       # slam_toolbox 实时 2D 占据栅格地图
+TOPIC_SEMANTIC_GRID = '/semantic_map/grid'    # 经激光射线动态擦除/注入后的实时融合栅格 -> A* 导航
 TOPIC_SEMANTIC_MAP = '/semantic_map/state'    # 综合语义地图节点 -> 上位机可视化
 TOPIC_SEMANTIC_MAP_CMD = '/semantic_map/cmd'  # 上位机 -> 综合语义地图清空/控制指令
 TOPIC_NAV_CMD = '/nav/cmd'                    # 上位机 -> A* 导航节点（设目标/启动/停止）

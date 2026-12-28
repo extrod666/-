@@ -36,6 +36,7 @@ from disinfect_car.topics import (
     TOPIC_IR_LINE_STATE,
     TOPIC_NAV_STATE,
     TOPIC_SCAN_RAW,
+    TOPIC_SEMANTIC_GRID,
     TOPIC_SEMANTIC_MAP,
     TOPIC_SEMANTIC_MAP_CMD,
     TOPIC_SLAM_MAP,
@@ -109,6 +110,8 @@ class SemanticMapNode(Node):
         self._tf_listener = TransformListener(self._tf_buffer, self)
 
         # 内部状态缓存
+        self._grid_msg_info = None
+        self._raw_grid: Optional[np.ndarray] = None
         self._grid_meta: Optional[Dict[str, Any]] = None
         self._grid_png_b64: str = ''
         self._grid_seq: int = 0
@@ -144,6 +147,7 @@ class SemanticMapNode(Node):
         self.create_subscription(String, TOPIC_SEMANTIC_MAP_CMD, self._on_cmd, 10)
 
         self.pub = self.create_publisher(String, TOPIC_SEMANTIC_MAP, 10)
+        self.grid_pub = self.create_publisher(OccupancyGrid, TOPIC_SEMANTIC_GRID, 2)
 
         rate = max(1.0, float(self.get_parameter('publish_rate_hz').value))
         self.timer = self.create_timer(1.0 / rate, self._on_timer)
@@ -157,28 +161,11 @@ class SemanticMapNode(Node):
         if w <= 0 or h <= 0 or len(msg.data) < w * h:
             return
 
+        self._grid_msg_info = msg.info
+        self._raw_grid = np.asarray(msg.data, dtype=np.int8).reshape((h, w)).copy()
         res = float(msg.info.resolution)
         ox = float(msg.info.origin.position.x)
         oy = float(msg.info.origin.position.y)
-
-        if HAS_CV2 and cv2 is not None:
-            raw = np.asarray(msg.data, dtype=np.int8).reshape((h, w))
-            # 渲染为彩色 RGBA/BGR 栅格：未知=深灰蓝，空地=浅灰白，障碍物=深红/黑
-            img = np.empty((h, w, 3), dtype=np.uint8)
-            img[:, :] = (42, 30, 22)  # BGR: 未知区域深 slate
-            free_mask = (raw >= 0) & (raw < 45)
-            occ_mask = raw >= 50
-            mid_mask = (raw >= 45) & (raw < 50)
-            img[free_mask] = (232, 224, 215)  # 空地亮色
-            img[mid_mask] = (140, 140, 140)
-            img[occ_mask] = (68, 68, 239)     # 障碍物醒目红
-            # OccupancyGrid 行 0 在地图最下方，翻转使图像顶部为 +y
-            img = np.flipud(img)
-            ok, buf = cv2.imencode('.png', img, [int(cv2.IMWRITE_PNG_COMPRESSION), 6])
-            if ok:
-                self._grid_png_b64 = base64.b64encode(buf.tobytes()).decode('ascii')
-
-        self._grid_seq += 1
         self._grid_meta = {
             'seq': self._grid_seq,
             'width': w,
@@ -187,6 +174,77 @@ class SemanticMapNode(Node):
             'origin_x': round(ox, 3),
             'origin_y': round(oy, 3),
         }
+
+    def _build_dynamic_grid_and_png(
+        self, rx: float, ry: float, scan_pts: List[List[float]]
+    ) -> None:
+        """基于 SLAM 静态底图执行实时激光射线擦除（清除残影）与当前帧障碍物注入。"""
+        if self._raw_grid is None or self._grid_meta is None or self._grid_msg_info is None:
+            return
+
+        grid = self._raw_grid.copy()
+        h, w = grid.shape
+        res = float(self._grid_msg_info.resolution)
+        ox = float(self._grid_msg_info.origin.position.x)
+        oy = float(self._grid_msg_info.origin.position.y)
+
+        if scan_pts and res > 1e-4 and HAS_CV2 and cv2 is not None:
+            # 用 uint8 副本做光栅射线擦除：unknown=255, free=0, occ=100
+            canvas = np.where(grid < 0, 255, grid).astype(np.uint8)
+            gx0 = int(math.floor((rx - ox) / res))
+            gy0 = int(math.floor((ry - oy) / res))
+            if 0 <= gx0 < w and 0 <= gy0 < h:
+                hit_cells: List[Tuple[int, int]] = []
+                for hx, hy in scan_pts:
+                    dx = hx - rx
+                    dy = hy - ry
+                    dist = math.hypot(dx, dy)
+                    if dist < 0.08:
+                        continue
+                    # 射线只擦除到击中点前 1.5 格（约 0.075m），避免误擦真实墙体
+                    clear_ratio = max(0.0, (dist - 1.5 * res) / dist)
+                    cx = rx + dx * clear_ratio
+                    cy = ry + dy * clear_ratio
+                    gxc = max(0, min(w - 1, int(math.floor((cx - ox) / res))))
+                    gyc = max(0, min(h - 1, int(math.floor((cy - oy) / res))))
+                    cv2.line(canvas, (gx0, gy0), (gxc, gyc), 0, thickness=1)
+
+                    gxh = int(math.floor((hx - ox) / res))
+                    gyh = int(math.floor((hy - oy) / res))
+                    if 0 <= gxh < w and 0 <= gyh < h:
+                        hit_cells.append((gxh, gyh))
+
+                # 实时注入当前帧激光击中障碍物
+                for gxh, gyh in hit_cells:
+                    canvas[gyh, gxh] = 100
+
+                grid = np.where(canvas == 255, -1, canvas).astype(np.int8)
+
+        # 渲染为轻量 PNG（未知=深底，空地=浅灰白，障碍=醒目红）
+        if HAS_CV2 and cv2 is not None:
+            img = np.empty((h, w, 3), dtype=np.uint8)
+            img[:, :] = (42, 30, 22)
+            free_mask = (grid >= 0) & (grid < 45)
+            occ_mask = grid >= 50
+            mid_mask = (grid >= 45) & (grid < 50)
+            img[free_mask] = (232, 224, 215)
+            img[mid_mask] = (140, 140, 140)
+            img[occ_mask] = (68, 68, 239)
+            img = np.flipud(img)
+            ok, buf = cv2.imencode('.png', img, [int(cv2.IMWRITE_PNG_COMPRESSION), 6])
+            if ok:
+                self._grid_png_b64 = base64.b64encode(buf.tobytes()).decode('ascii')
+
+        self._grid_seq += 1
+        self._grid_meta['seq'] = self._grid_seq
+
+        # 同步发布动态融合栅格给 astar_nav_node，保证所见即所规划
+        out_grid = OccupancyGrid()
+        out_grid.header.stamp = self.get_clock().now().to_msg()
+        out_grid.header.frame_id = self.map_frame
+        out_grid.info = self._grid_msg_info
+        out_grid.data = grid.ravel().tolist()
+        self.grid_pub.publish(out_grid)
 
     def _on_scan(self, msg: LaserScan) -> None:
         self._last_scan = msg
@@ -223,6 +281,8 @@ class SemanticMapNode(Node):
             self._next_marker_id = 1
             self.get_logger().info('[综合地图] 已清空历史轨迹与语义标记')
         elif cmd == 'RESET_SLAM':
+            self._raw_grid = None
+            self._grid_msg_info = None
             self._grid_meta = None
             self._grid_png_b64 = ''
             self._grid_seq += 1
@@ -332,6 +392,8 @@ class SemanticMapNode(Node):
             self._record_tracks(x, y, yaw, now)
             self._update_markers(x, y, yaw)
         scan_pts = self._project_scan(x, y, yaw, now) if tf_ok else []
+        if self._raw_grid is not None:
+            self._build_dynamic_grid_and_png(x, y, scan_pts)
 
         payload = {
             'frame': frame,

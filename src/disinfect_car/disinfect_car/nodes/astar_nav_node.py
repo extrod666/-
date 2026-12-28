@@ -38,6 +38,7 @@ from disinfect_car.topics import (
     TOPIC_NAV_CMD,
     TOPIC_NAV_STATE,
     TOPIC_NAV_VEL,
+    TOPIC_SEMANTIC_GRID,
     TOPIC_SLAM_MAP,
     dumps_json,
     loads_json,
@@ -72,7 +73,7 @@ class AStarNavNode(Node):
     def __init__(self) -> None:
         super().__init__('astar_nav_node')
 
-        self.declare_parameter('map_topic', TOPIC_SLAM_MAP)
+        self.declare_parameter('map_topic', TOPIC_SEMANTIC_GRID)
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('odom_frame', 'odom')
         self.declare_parameter('base_frame', 'base_footprint')
@@ -123,7 +124,7 @@ class AStarNavNode(Node):
         map_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            durability=DurabilityPolicy.VOLATILE,
         )
         self.create_subscription(OccupancyGrid, self.map_topic, self._on_map, map_qos)
         self.create_subscription(String, TOPIC_NAV_CMD, self._on_nav_cmd, 10)
