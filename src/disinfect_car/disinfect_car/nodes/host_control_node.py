@@ -37,6 +37,7 @@ from disinfect_car.topics import (
     TOPIC_FSM_CMD,
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
+    TOPIC_GIMBAL_CMD,
     TOPIC_IR_LINE_STATE,
     TOPIC_LIDAR_STATE,
     TOPIC_MANUAL_CMD,
@@ -46,6 +47,8 @@ from disinfect_car.topics import (
     TOPIC_SEMANTIC_MAP_CMD,
     TOPIC_ULTRASONIC_STATE,
     TOPIC_VISION_DEBUG_IMG,
+    TOPIC_VISION_LANE,
+    TOPIC_VISION_LANE_IMG,
     TOPIC_VISION_MARKER,
     dumps_json,
     loads_json,
@@ -196,7 +199,9 @@ INDEX_HTML = """<!DOCTYPE html>
         <span class="lg-item"><span class="lg-sw" style="background:#d7e0e8"></span>SLAM空地</span>
         <span class="lg-item"><span class="lg-sw" style="background:#ef4444"></span>SLAM静态障碍</span>
         <span class="lg-item"><span class="lg-sw" style="background:#facc15;border-radius:50%"></span>实时激光点云</span>
-        <span class="lg-item"><span class="lg-sw" style="background:#111827;border:2px solid #38bdf8"></span>红外黑线轨迹</span>
+        <span class="lg-item"><span class="lg-sw" style="background:rgba(16,185,129,0.45);border:1px solid #10b981"></span>已识别道路走廊</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#0f172a;border:2px solid #06b6d4"></span>融合黑线轨道</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#34d399;border-radius:50%"></span>当前帧视觉黑线</span>
         <span class="lg-item"><span class="lg-sw" style="background:#fb923c"></span>丢线预警点</span>
         <span class="lg-item"><span class="lg-sw" style="background:#38bdf8;border-radius:50%"></span>待消杀点</span>
         <span class="lg-item"><span class="lg-sw" style="background:#22c55e;border-radius:50%"></span>已消杀点</span>
@@ -287,9 +292,18 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <h2><span>视觉识别 (vision_marker_node)</span><span id="visHealth" class="badge OFFLINE">OFFLINE</span></h2>
-      <div class="row"><span class="muted">识别目标</span><b id="visType">NONE</b></div>
-      <div class="row"><span class="muted">方位角 / 面积 / 置信</span><span id="visDetail">0.0° / 0 / 0.00</span></div>
+      <h2><span>视觉黑线 IPM & 标识识别</span><span id="laneHealth" class="badge OFFLINE">OFFLINE</span></h2>
+      <div class="btns" style="margin-bottom:8px">
+        <button class="b-start" onclick="sendGimbal('LINE')">⬇️ 云台低头 (巡线)</button>
+        <button class="b-manual" onclick="sendGimbal('SCAN')">⬆️ 云台平视 (识别)</button>
+        <button id="camModeBtn" class="b-reset" onclick="toggleCamMode()">切换画面: 黑线鸟瞰图</button>
+      </div>
+      <div class="row"><span class="muted">云台模式 / 就绪</span><b id="laneGimbal">-</b></div>
+      <div class="row"><span class="muted">黑线形态 / 点数</span><b id="laneCurve">NONE / 0</b></div>
+      <div class="row"><span class="muted">前瞻偏差 / 切线角</span><b id="laneGeom">0.0cm / 0.0°</b></div>
+      <hr style="border-color:var(--border);opacity:.4" />
+      <div class="row"><span class="muted">色块识别 (vision_marker)</span><span id="visHealth" class="badge OFFLINE">OFFLINE</span></div>
+      <div class="row"><span class="muted">识别目标 / 方位角</span><span id="visType">NONE</span> <span id="visDetail" class="muted">0.0°</span></div>
       <div class="row"><span class="muted">视觉帧率</span><span id="visFps">0.0 FPS</span></div>
       <div style="margin-top:8px">
         <label style="font-size:13px"><input type="checkbox" id="camToggle" checked /> 开启实时调试画面 (2Hz)</label>
@@ -301,6 +315,20 @@ INDEX_HTML = """<!DOCTYPE html>
 <script>
 let holdTimer = null;
 let curVec = [0, 0, 0];
+let camMode = 'lane'; // 'lane' = IPM BEV, 'marker' = color marker
+
+async function sendGimbal(mode) {
+  await fetch('/api/gimbal', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({mode})
+  }).catch(()=>{});
+}
+
+function toggleCamMode() {
+  camMode = (camMode === 'lane') ? 'marker' : 'lane';
+  document.getElementById('camModeBtn').textContent =
+    camMode === 'lane' ? '切换画面: 黑线鸟瞰图' : '切换画面: 色块识别图';
+}
 
 function setBadge(id, health, hz) {
   const el = document.getElementById(id);
@@ -571,6 +599,48 @@ function drawMap() {
     }
   }
 
+  // 4.5) 视觉 + 红外融合全局【道路走廊 + 黑线轨道】（2.5cm 精细地图层）
+  const vLane = latestMap.vision_lane_pts || [];
+  if (vLane.length > 0) {
+    // 第一遍：半透明绿色铺出已识别可通行道路走廊（约 18cm 宽）
+    const roadR = Math.max(6, 0.09 * mapScale);
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
+    for (let i = 0; i < vLane.length; i++) {
+      const [px, py] = w2c(vLane[i][0], vLane[i][1]);
+      ctx.beginPath(); ctx.arc(px, py, roadR, 0, Math.PI * 2); ctx.fill();
+    }
+    // 第二遍：青色描边 + 深黑线芯，醒目突出黑胶带真实走向与形状
+    const outerPx = Math.max(5, Math.ceil(0.036 * mapScale));
+    const innerPx = Math.max(2.5, Math.ceil(0.018 * mapScale));
+    for (let i = 0; i < vLane.length; i++) {
+      const [wx, wy, conf] = vLane[i];
+      const [px, py] = w2c(wx, wy);
+      ctx.fillStyle = `rgba(6, 182, 212, ${Math.max(0.45, Math.min(0.95, conf || 0.8))})`;
+      ctx.fillRect(px - outerPx / 2, py - outerPx / 2, outerPx, outerPx);
+      ctx.fillStyle = '#090d16';
+      ctx.fillRect(px - innerPx / 2, py - innerPx / 2, innerPx, innerPx);
+    }
+  }
+  // 当前帧实时视觉识别黑线（高亮荧光绿折线 + 道路前沿高亮）
+  const vLive = latestMap.vision_lane_live || [];
+  if (vLive.length > 0) {
+    ctx.save();
+    // 实时道路前沿微光
+    const liveRoadR = Math.max(7, 0.095 * mapScale);
+    ctx.fillStyle = 'rgba(52, 211, 153, 0.22)';
+    for (let i = 0; i < vLive.length; i++) {
+      const [px, py] = w2c(vLive[i][0], vLive[i][1]);
+      ctx.beginPath(); ctx.arc(px, py, liveRoadR, 0, Math.PI * 2); ctx.fill();
+    }
+    // 实时黑线绿点高亮
+    ctx.fillStyle = '#34d399';
+    for (let i = 0; i < vLive.length; i++) {
+      const [px, py] = w2c(vLive[i][0], vLive[i][1]);
+      ctx.beginPath(); ctx.arc(px, py, 2.8, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
   // 5) 当前帧激光雷达障碍物点云
   const spts = latestMap.scan_pts || [];
   ctx.fillStyle = '#facc15';
@@ -683,8 +753,9 @@ async function pollMap() {
     }
     const p = data.pose;
     const slamTag = data.slam_ready ? 'SLAM已建图' : '等待SLAM(/map)';
+    const gCells = (data.vision_lane_pts || []).length;
     document.getElementById('mapMeta').textContent =
-      `坐标系:${data.frame} (${slamTag}) | 位姿:(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.yaw_deg.toFixed(1)}°) | 黑线点:${(data.line_pts||[]).length}`;
+      `坐标系:${data.frame} (${slamTag}) | 位姿:(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.yaw_deg.toFixed(1)}°) | 全局黑线格:${gCells}`;
     const nav = data.nav || {};
     if (nav.message) {
       const distTxt = nav.goal ? ` | 距目标 ${Number(nav.dist_to_goal_m || 0).toFixed(2)}m` : '';
@@ -706,6 +777,7 @@ async function pollStatus() {
     setBadge('ultraHealth', m.ultrasonic.health, m.ultrasonic.hz);
     setBadge('fusHealth', m.fusion.health, m.fusion.hz);
     setBadge('visHealth', m.vision.health, m.vision.hz);
+    if (m.vision_lane) setBadge('laneHealth', m.vision_lane.health, m.vision_lane.hz);
     setBadge('mapHealth', m.semantic_map.health, m.semantic_map.hz);
 
     const fsm = m.fsm.data || {};
@@ -762,6 +834,14 @@ async function pollStatus() {
     document.getElementById('visDetail').textContent =
       `${Number(vis.angle_deg ?? 0).toFixed(1)}° / ${vis.area ?? 0} / ${Number(vis.conf ?? 0).toFixed(2)}`;
     document.getElementById('visFps').textContent = `${Number(vis.fps ?? 0).toFixed(1)} FPS`;
+
+    const vl = (m.vision_lane && m.vision_lane.data) || {};
+    document.getElementById('laneGimbal').textContent =
+      `${vl.gimbal_mode || '-'} (${vl.gimbal_ready ? '就绪' : '暂停'})`;
+    document.getElementById('laneCurve').textContent =
+      `${vl.curve_type || 'NONE'} / ${vl.point_count ?? 0} pts`;
+    document.getElementById('laneGeom').textContent =
+      `${(Number(vl.lookahead_err_m ?? 0) * 100).toFixed(1)}cm / ${Number(vl.heading_deg ?? 0).toFixed(1)}°`;
   } catch (e) {
     setBadge('connBadge', 'OFFLINE');
   }
@@ -771,7 +851,8 @@ setInterval(pollStatus, 250);
 setInterval(pollMap, 300);
 setInterval(() => {
   if (document.getElementById('camToggle').checked) {
-    document.getElementById('camImg').src = '/api/frame.jpg?t=' + Date.now();
+    const ep = camMode === 'lane' ? '/api/lane_frame.jpg' : '/api/frame.jpg';
+    document.getElementById('camImg').src = ep + '?t=' + Date.now();
   }
 }, 500);
 pollStatus();
@@ -809,19 +890,22 @@ class HostControlNode(Node):
             'lidar': _StreamTracker(),
             'ultrasonic': _StreamTracker(),
             'vision': _StreamTracker(),
+            'vision_lane': _StreamTracker(),
             'fusion': _StreamTracker(),
             'semantic_map': _StreamTracker(),
             'cmd_vel': _StreamTracker(),
         }
         self._latest_map: Dict[str, Any] = {}
         self._latest_jpeg: Optional[bytes] = None
+        self._latest_lane_jpeg: Optional[bytes] = None
         self._bridge = CvBridge() if HAS_CV and CvBridge is not None else None
 
-        # 发布器：统一交给 mission_fsm_node 仲裁
+        # 发布器：统一交给 mission_fsm_node / vision_lane_node 仲裁
         self.fsm_cmd_pub = self.create_publisher(String, TOPIC_FSM_CMD, 10)
         self.manual_cmd_pub = self.create_publisher(String, TOPIC_MANUAL_CMD, 10)
         self.map_cmd_pub = self.create_publisher(String, TOPIC_SEMANTIC_MAP_CMD, 10)
         self.nav_cmd_pub = self.create_publisher(String, TOPIC_NAV_CMD, 10)
+        self.gimbal_cmd_pub = self.create_publisher(String, TOPIC_GIMBAL_CMD, 10)
 
         # 订阅全车状态
         self.create_subscription(String, TOPIC_FSM_STATE, self._make_json_cb('fsm'), 10)
@@ -829,11 +913,13 @@ class HostControlNode(Node):
         self.create_subscription(String, TOPIC_LIDAR_STATE, self._make_json_cb('lidar'), 10)
         self.create_subscription(String, TOPIC_ULTRASONIC_STATE, self._make_json_cb('ultrasonic'), 10)
         self.create_subscription(String, TOPIC_VISION_MARKER, self._make_json_cb('vision'), 10)
+        self.create_subscription(String, TOPIC_VISION_LANE, self._make_json_cb('vision_lane'), 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._make_json_cb('fusion'), 10)
         self.create_subscription(String, TOPIC_SEMANTIC_MAP, self._on_semantic_map, 5)
         self.create_subscription(Twist, TOPIC_CMD_VEL, self._on_cmd_vel, 10)
         if self._bridge is not None:
             self.create_subscription(Image, TOPIC_VISION_DEBUG_IMG, self._on_debug_img, 2)
+            self.create_subscription(Image, TOPIC_VISION_LANE_IMG, self._on_lane_debug_img, 2)
 
         self._httpd = self._start_http_server()
         self.get_logger().info(
@@ -890,6 +976,18 @@ class HostControlNode(Node):
         except Exception:  # noqa: BLE001
             pass
 
+    def _on_lane_debug_img(self, msg: Image) -> None:
+        if self._bridge is None or cv2 is None:
+            return
+        try:
+            frame = self._bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+            ok, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if ok:
+                with self._lock:
+                    self._latest_lane_jpeg = buf.tobytes()
+        except Exception:  # noqa: BLE001
+            pass
+
     def get_status_snapshot(self) -> Dict[str, Any]:
         now = time.time()
         with self._lock:
@@ -905,6 +1003,28 @@ class HostControlNode(Node):
     def get_latest_jpeg(self) -> Optional[bytes]:
         with self._lock:
             return self._latest_jpeg
+
+    def get_latest_lane_jpeg(self) -> Optional[bytes]:
+        with self._lock:
+            return self._latest_lane_jpeg
+
+    def send_gimbal_cmd(self, body: Dict[str, Any]) -> bool:
+        mode = str(body.get('mode', '')).strip().upper()
+        payload: Dict[str, Any] = {'ts': round(time.time(), 3)}
+        if mode in {'LINE', 'SCAN'}:
+            payload['mode'] = mode
+        elif 'pitch' in body or 'yaw' in body:
+            if 'pitch' in body:
+                payload['pitch'] = int(body['pitch'])
+            if 'yaw' in body:
+                payload['yaw'] = int(body['yaw'])
+        else:
+            return False
+        msg = String()
+        msg.data = dumps_json(payload)
+        self.gimbal_cmd_pub.publish(msg)
+        self.get_logger().info(f'[上位机云台指令] /gimbal/cmd <- {payload}')
+        return True
 
     def send_fsm_cmd(self, cmd: str) -> bool:
         cmd_u = cmd.strip().upper()
@@ -1040,6 +1160,18 @@ class HostControlNode(Node):
                         self.send_header('Content-Length', str(len(jpg)))
                         self.end_headers()
                         self.wfile.write(jpg)
+                elif path == '/api/lane_frame.jpg':
+                    jpg = node_ref.get_latest_lane_jpeg()
+                    if jpg is None:
+                        self.send_response(204)
+                        self.end_headers()
+                    else:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'image/jpeg')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Content-Length', str(len(jpg)))
+                        self.end_headers()
+                        self.wfile.write(jpg)
                 else:
                     self._send_json(404, {'error': 'not found'})
 
@@ -1052,6 +1184,11 @@ class HostControlNode(Node):
                         self._send_json(200, {'ok': True, 'cmd': cmd.upper()})
                     else:
                         self._send_json(400, {'ok': False, 'error': f'invalid cmd: {cmd}'})
+                elif path == '/api/gimbal':
+                    if node_ref.send_gimbal_cmd(body):
+                        self._send_json(200, {'ok': True})
+                    else:
+                        self._send_json(400, {'ok': False, 'error': 'invalid gimbal cmd'})
                 elif path == '/api/map/cmd':
                     cmd = str(body.get('cmd', ''))
                     if node_ref.send_map_cmd(cmd):

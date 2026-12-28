@@ -40,6 +40,7 @@ from disinfect_car.topics import (
     TOPIC_SEMANTIC_MAP,
     TOPIC_SEMANTIC_MAP_CMD,
     TOPIC_SLAM_MAP,
+    TOPIC_VISION_LANE,
     dumps_json,
     loads_json,
 )
@@ -130,6 +131,16 @@ class SemanticMapNode(Node):
         self._next_marker_id = 1
         self._prev_fsm_state = ''
 
+        # 视觉 + 红外融合全局黑线置信度栅格（2.5cm 稀疏世界格，抗 SLAM 动态扩容）
+        self._lane_res: float = 0.025
+        self._lane_cells: Dict[Tuple[int, int], float] = {}
+        self._vision_lane_data: Dict[str, Any] = {}
+        self._vision_lane_ts: float = 0.0
+        self._vision_lane_live_world: List[List[float]] = []
+        self._prev_pose_yaw: Optional[float] = None
+        self._prev_pose_ts: float = 0.0
+        self._est_wz: float = 0.0
+
         # /map 订阅（兼容 TRANSIENT_LOCAL 与 VOLATILE）
         map_qos = QoSProfile(
             depth=1,
@@ -141,6 +152,7 @@ class SemanticMapNode(Node):
             LaserScan, self.scan_topic, self._on_scan, qos_profile_sensor_data
         )
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._on_ir, 10)
+        self.create_subscription(String, TOPIC_VISION_LANE, self._on_vision_lane, 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._on_fusion, 10)
         self.create_subscription(String, TOPIC_FSM_STATE, self._on_fsm, 10)
         self.create_subscription(String, TOPIC_NAV_STATE, self._on_nav, 10)
@@ -256,6 +268,12 @@ class SemanticMapNode(Node):
             self._ir_data = data
             self._ir_ts = time.time()
 
+    def _on_vision_lane(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self._vision_lane_data = data
+            self._vision_lane_ts = time.time()
+
     def _on_fusion(self, msg: String) -> None:
         data = loads_json(msg.data)
         if data:
@@ -277,9 +295,11 @@ class SemanticMapNode(Node):
         if cmd == 'CLEAR':
             self._robot_path.clear()
             self._line_pts.clear()
+            self._lane_cells.clear()
+            self._vision_lane_live_world.clear()
             self._markers.clear()
             self._next_marker_id = 1
-            self.get_logger().info('[综合地图] 已清空历史轨迹与语义标记')
+            self.get_logger().info('[综合地图] 已清空历史轨迹、全局黑线层与语义标记')
         elif cmd == 'RESET_SLAM':
             self._raw_grid = None
             self._grid_msg_info = None
@@ -288,9 +308,11 @@ class SemanticMapNode(Node):
             self._grid_seq += 1
             self._robot_path.clear()
             self._line_pts.clear()
+            self._lane_cells.clear()
+            self._vision_lane_live_world.clear()
             self._markers.clear()
             self._next_marker_id = 1
-            self.get_logger().info('[综合地图] 已清空 SLAM 栅格缓存与历史轨迹，等待重新建图')
+            self.get_logger().info('[综合地图] 已清空 SLAM 栅格缓存与全局黑线层，等待重新建图')
 
     def _lookup_pose(self) -> Tuple[str, float, float, float, bool]:
         """优先获取 map->base_footprint，不可用时回退 odom->base_footprint。"""
@@ -336,6 +358,94 @@ class SemanticMapNode(Node):
                 self._line_pts.append([round(wx, 3), round(wy, 3), on_line])
                 if len(self._line_pts) > self.max_track_pts:
                     self._line_pts = self._line_pts[-self.max_track_pts:]
+            # 红外压线时作为物理真值强锚点写入全局黑线置信度栅格
+            if on_line == 1:
+                gx = int(math.floor(wx / self._lane_res))
+                gy = int(math.floor(wy / self._lane_res))
+                self._lane_cells[(gx, gy)] = min(10.0, self._lane_cells.get((gx, gy), 0.0) + 2.5)
+
+    def _fuse_vision_lane(self, x: float, y: float, yaw: float, now: float) -> None:
+        """将视觉 IPM 提取的车体系黑线点云投影至全局 SLAM 坐标系，并进行置信度融合与误检擦除。"""
+        # 估算当前角速度（防原地急转时因图像延迟造成地图拖影）
+        if self._prev_pose_yaw is not None and (now - self._prev_pose_ts) > 1e-3:
+            dyaw = math.atan2(math.sin(yaw - self._prev_pose_yaw), math.cos(yaw - self._prev_pose_yaw))
+            self._est_wz = abs(dyaw) / (now - self._prev_pose_ts)
+        self._prev_pose_yaw = yaw
+        self._prev_pose_ts = now
+
+        self._vision_lane_live_world = []
+        if (now - self._vision_lane_ts) > 1.0 or not self._vision_lane_data:
+            return
+        if not bool(self._vision_lane_data.get('gimbal_ready', False)):
+            return
+
+        pts_base = self._vision_lane_data.get('pts_base', [])
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+
+        hit_cells = set()
+        for pt in pts_base:
+            if len(pt) < 2:
+                continue
+            xb, yb = float(pt[0]), float(pt[1])
+            # 仅把高精度黄金区间（x <= 0.72m）写入全局地图
+            if xb < 0.14 or xb > 0.75:
+                continue
+            wx = x + xb * cos_y - yb * sin_y
+            wy = y + xb * sin_y + yb * cos_y
+            self._vision_lane_live_world.append([round(wx, 3), round(wy, 3)])
+            gx = int(math.floor(wx / self._lane_res))
+            gy = int(math.floor(wy / self._lane_res))
+            hit_cells.add((gx, gy))
+
+        # 若车身角速度过大，仅更新实时显示，不写入全局地图（避免时间差拖影）
+        if self._est_wz > 0.65:
+            return
+
+        # 1) 对当前视野命中的黑线格加分
+        for cell in hit_cells:
+            self._lane_cells[cell] = min(10.0, self._lane_cells.get(cell, 0.0) + 1.4)
+
+        # 2) 对相机近前黄金区 (0.18..0.65m, |y|<=0.26m) 内未命中的旧格子缓慢衰减，自动擦除阴影误检
+        to_delete = []
+        for cell, score in list(self._lane_cells.items()):
+            if cell in hit_cells:
+                continue
+            cwx = (cell[0] + 0.5) * self._lane_res
+            cwy = (cell[1] + 0.5) * self._lane_res
+            dx = cwx - x
+            dy = cwy - y
+            # 转回 base_footprint
+            lx = dx * cos_y + dy * sin_y
+            ly = -dx * sin_y + dy * cos_y
+            if 0.18 <= lx <= 0.62 and abs(ly) <= 0.24:
+                # 若紧邻当前命中格（1 格内）则保留，避免边缘闪烁
+                near_hit = any((cell[0] + ox, cell[1] + oy) in hit_cells for ox in (-1, 0, 1) for oy in (-1, 0, 1))
+                if not near_hit:
+                    new_score = score - 0.35
+                    if new_score <= 0.0:
+                        to_delete.append(cell)
+                    else:
+                        self._lane_cells[cell] = new_score
+        for cell in to_delete:
+            self._lane_cells.pop(cell, None)
+
+        # 控制稀疏格上限（防止长时间运行无限增长）
+        if len(self._lane_cells) > 3500:
+            sorted_items = sorted(self._lane_cells.items(), key=lambda kv: kv[1], reverse=True)[:3000]
+            self._lane_cells = dict(sorted_items)
+
+    def _export_global_lane_points(self) -> List[List[float]]:
+        """导出高置信度全局黑线格中心 [[wx, wy, conf], ...]。"""
+        out: List[List[float]] = []
+        for (gx, gy), score in self._lane_cells.items():
+            if score >= 2.0:
+                wx = (gx + 0.5) * self._lane_res
+                wy = (gy + 0.5) * self._lane_res
+                out.append([round(wx, 3), round(wy, 3), round(min(1.0, score / 6.0), 2)])
+        if len(out) > 1200:
+            out.sort(key=lambda item: item[2], reverse=True)
+            out = out[:1200]
+        return out
 
     def add_semantic_marker(
         self, mtype: str, x: float, y: float, status: str = 'PENDING'
@@ -390,11 +500,13 @@ class SemanticMapNode(Node):
         frame, x, y, yaw, tf_ok = self._lookup_pose()
         if tf_ok:
             self._record_tracks(x, y, yaw, now)
+            self._fuse_vision_lane(x, y, yaw, now)
             self._update_markers(x, y, yaw)
         scan_pts = self._project_scan(x, y, yaw, now) if tf_ok else []
         if self._raw_grid is not None:
             self._build_dynamic_grid_and_png(x, y, scan_pts)
 
+        global_lane_pts = self._export_global_lane_points()
         payload = {
             'frame': frame,
             'tf_ok': tf_ok,
@@ -411,6 +523,17 @@ class SemanticMapNode(Node):
             'scan_pts': scan_pts,
             'robot_path': self._robot_path,
             'line_pts': self._line_pts,
+            'vision_lane_pts': global_lane_pts,
+            'vision_lane_live': self._vision_lane_live_world,
+            'vision_lane_meta': {
+                'detected': bool(self._vision_lane_data.get('detected', False)),
+                'gimbal_mode': str(self._vision_lane_data.get('gimbal_mode', 'UNKNOWN')),
+                'gimbal_ready': bool(self._vision_lane_data.get('gimbal_ready', False)),
+                'curve_type': str(self._vision_lane_data.get('curve_type', 'NONE')),
+                'heading_deg': float(self._vision_lane_data.get('heading_deg', 0.0)),
+                'lookahead_err_m': float(self._vision_lane_data.get('lookahead_err_m', 0.0)),
+                'global_cells': len(global_lane_pts),
+            },
             'markers': self._markers,
             'nav': {
                 'status': self._nav_data.get('status', 'IDLE'),

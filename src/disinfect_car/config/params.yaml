@@ -32,6 +32,42 @@ vision_marker_node:
     # 连续命中确认帧数（防单帧反光误报）
     confirm_frames: 2
 
+vision_lane_node:
+  ros__parameters:
+    camera_topic: "/ascamera/camera_publisher/rgb0/image"
+    camera_info_topic: "/ascamera/camera_publisher/rgb0/camera_info"
+    scan_topic: "/scan_raw"
+    # 云台 PWM 舵机参数（已实测：id1=Yaw偏航, id2=Pitch俯仰）
+    gimbal_yaw_id: 1
+    gimbal_pitch_id: 2
+    gimbal_yaw_center: 1500
+    gimbal_pitch_line: 1800
+    gimbal_pitch_scan: 1500
+    gimbal_default_mode: "LINE"
+    gimbal_settle_sec: 0.65
+    # 相机相对 base_footprint 的外参（低头 pitch=1800 实测拟合）
+    cam_x_m: 0.10
+    cam_h_m: 0.135
+    cam_pitch_deg: 31.0
+    # 鸟瞰图范围与分辨率（2.5mm/px，清晰覆盖 1cm 窄黑胶带）
+    bev_x_min_m: 0.15
+    bev_x_max_m: 0.90
+    bev_y_half_m: 0.38
+    bev_res_m: 0.0025
+    # 激光雷达自由空间遮罩参数（自动切除前方障碍物及周边阴影）
+    lidar_angle_offset_deg: 0.0
+    lidar_ccw_positive: true
+    lidar_x_offset_m: -0.02
+    lidar_margin_m: 0.045
+    # 黑胶带提取参数（相对浅色瓷砖背景亮度比 + 物理宽度约束）
+    dark_ratio_thresh: 0.56
+    min_floor_bg_luma: 95.0
+    tape_width_min_m: 0.007
+    tape_width_max_m: 0.055
+    lookahead_dist_m: 0.30
+    publish_debug_image: true
+    debug_rate_hz: 3.0
+
 lidar_node:
   ros__parameters:
     scan_topic: "/scan_raw"

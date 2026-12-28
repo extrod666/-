@@ -9,6 +9,7 @@
   P5 终止：FINISHED（达标 + 识别异色终点牌）                 -> 熄灭/提示音，平稳停车完工
 """
 
+import math
 import time
 from typing import Dict, List
 
@@ -45,12 +46,14 @@ from disinfect_car.topics import (
     TOPIC_FSM_CMD,
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
+    TOPIC_GIMBAL_CMD,
     TOPIC_IR_LINE_STATE,
     TOPIC_MANUAL_CMD,
     TOPIC_NAV_VEL,
     TOPIC_SET_BUZZER,
     TOPIC_SET_RGB,
     TOPIC_ULTRASONIC_STATE,
+    TOPIC_VISION_LANE,
     dumps_json,
     loads_json,
 )
@@ -150,9 +153,11 @@ class MissionFsmNode(Node):
             'right_min_dist_m': 9.99,
         }
         self.ultra_data: Dict = {}
+        self.vision_lane_data: Dict = {}
         self._last_ir_rx = 0.0
         self._last_fusion_rx = 0.0
         self._last_ultra_rx = 0.0
+        self._last_vision_lane_rx = 0.0
         self._manual_vel = (0.0, 0.0, 0.0)
         self._last_manual_rx = 0.0
         self._nav_vel = (0.0, 0.0, 0.0)
@@ -174,10 +179,12 @@ class MissionFsmNode(Node):
 
         self.cmd_vel_pub = self.create_publisher(Twist, TOPIC_CMD_VEL, 10)
         self.state_pub = self.create_publisher(String, TOPIC_FSM_STATE, 10)
+        self.gimbal_cmd_pub = self.create_publisher(String, TOPIC_GIMBAL_CMD, 10)
         self.rgb_pub = self.create_publisher(RGBStates, TOPIC_SET_RGB, 10) if HAS_RRC_MSGS else None
         self.buzzer_pub = self.create_publisher(BuzzerState, TOPIC_SET_BUZZER, 10) if HAS_RRC_MSGS else None
 
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._on_ir, 10)
+        self.create_subscription(String, TOPIC_VISION_LANE, self._on_vision_lane, 10)
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._on_fusion, 10)
         self.create_subscription(String, TOPIC_ULTRASONIC_STATE, self._on_ultrasonic, 10)
         self.create_subscription(String, TOPIC_FSM_CMD, self._on_cmd, 10)
@@ -209,6 +216,17 @@ class MissionFsmNode(Node):
             self.ultra_data = data
             self._last_ultra_rx = time.time()
 
+    def _on_vision_lane(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if data:
+            self.vision_lane_data = data
+            self._last_vision_lane_rx = time.time()
+
+    def _request_gimbal_mode(self, mode: str) -> None:
+        msg = String()
+        msg.data = dumps_json({'mode': mode, 'ts': round(time.time(), 3)})
+        self.gimbal_cmd_pub.publish(msg)
+
     def _on_cmd(self, msg: String) -> None:
         data = loads_json(msg.data)
         cmd = str(data.get('cmd', '')).upper()
@@ -225,8 +243,10 @@ class MissionFsmNode(Node):
                 self._lost_since = 0.0
                 self._obs_stop_since = 0.0
                 self._manual_vel = (0.0, 0.0, 0.0)
+                # 巡线与抬头严格互斥：启动巡线自动令云台低头至 LINE 模式
+                self._request_gimbal_mode('LINE')
                 self.state = STATE_LINE_FOLLOW
-                self.get_logger().info('收到 START，进入 LINE_FOLLOW')
+                self.get_logger().info('收到 START，切换云台至 LINE 并进入 LINE_FOLLOW')
         elif cmd == CMD_MANUAL_ON:
             if not self._estop_latched:
                 self.fault_reason = ''
@@ -369,6 +389,15 @@ class MissionFsmNode(Node):
         is_cross = bool(self.ir_data.get('is_cross', False))
         is_lost = bool(self.ir_data.get('is_lost', False))
 
+        # 视觉黑线前馈状态（与云台模式严格互斥）
+        vis_lane_fresh = self._last_vision_lane_rx > 0.0 and (now - self._last_vision_lane_rx) <= self.sensor_timeout
+        vis_gimbal_mode = str(self.vision_lane_data.get('gimbal_mode', 'LINE')) if vis_lane_fresh else 'LINE'
+        vis_gimbal_ready = bool(self.vision_lane_data.get('gimbal_ready', True)) if vis_lane_fresh else True
+        vis_lane_ok = bool(vis_lane_fresh and vis_gimbal_ready and self.vision_lane_data.get('detected', False))
+        vis_err_m = float(self.vision_lane_data.get('lookahead_err_m', 0.0)) if vis_lane_ok else 0.0
+        vis_heading_rad = math.radians(float(self.vision_lane_data.get('heading_deg', 0.0))) if vis_lane_ok else 0.0
+        vis_curve = str(self.vision_lane_data.get('curve_type', 'NONE')) if vis_lane_ok else 'NONE'
+
         ev_type = str(self.fusion_data.get('event_type', EVENT_NONE)) if fusion_fresh else EVENT_NONE
         ev_dist = float(self.fusion_data.get('dist_m', 9.99)) if fusion_fresh else 9.99
         ev_verified = bool(self.fusion_data.get('verified', False)) if fusion_fresh else False
@@ -443,8 +472,16 @@ class MissionFsmNode(Node):
                 self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
                 return
 
-            # 丢线超时监测（进入 P1 前先短时记忆回正）
-            if is_lost:
+            # 云台与巡线严格互斥：若云台处于抬头 SCAN 模式或正在转动未稳定，暂停前进巡线
+            if vis_lane_fresh and (vis_gimbal_mode != 'LINE' or not vis_gimbal_ready):
+                self._set_led('YELLOW')
+                self._publish_cmd_vel(0.0, 0.0, 0.0)
+                self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
+                return
+
+            # 丢线超时监测（视觉与红外同时丢线才计时，进入 P1 前先短时记忆回正）
+            both_lost = is_lost and (not vis_lane_ok)
+            if both_lost:
                 if self._lost_since <= 0.0:
                     self._lost_since = now
                 if (now - self._lost_since) >= self.lost_recover_sec:
@@ -507,7 +544,7 @@ class MissionFsmNode(Node):
                 vx = self.slow_speed
                 wz = self._compute_pid_wz(err)
 
-            # P4：正常循迹 / 路口直行 / 短时丢线回正
+            # P4：正常循迹（视觉前馈为主 + 4 路红外贴身微调/兜底） / 路口直行 / 短时丢线回正
             elif is_cross or now < self._cross_until:
                 self._obs_stop_since = 0.0
                 if is_cross:
@@ -516,7 +553,7 @@ class MissionFsmNode(Node):
                 self._set_led('GREEN')
                 vx = self.cross_speed
                 wz = 0.0
-            elif is_lost:
+            elif both_lost:
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('YELLOW')
@@ -526,8 +563,26 @@ class MissionFsmNode(Node):
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('GREEN')
-                vx = self.cruise_speed
-                wz = self._compute_pid_wz(err)
+                if vis_lane_ok:
+                    # 视觉 Pure Pursuit 前馈 + 航向角前馈（提前应对弯道与 90° 直角弯）
+                    wz_vis = max(-self.max_wz, min(self.max_wz, 2.8 * vis_err_m + 0.9 * vis_heading_rad))
+                    if abs(vis_err_m) > 0.02:
+                        self._last_dir = -1.0 if vis_err_m > 0.0 else 1.0
+                    if vis_curve in ('LEFT_90', 'RIGHT_90'):
+                        vx = max(self.slow_speed, self.cruise_speed * 0.55)
+                    elif vis_curve in ('LEFT_CURVE', 'RIGHT_CURVE'):
+                        vx = max(self.slow_speed, self.cruise_speed * 0.78)
+                    else:
+                        vx = self.cruise_speed
+                    if not is_lost:
+                        wz_ir = self._compute_pid_wz(err)
+                        wz = max(-self.max_wz, min(self.max_wz, 0.75 * wz_vis + 0.25 * wz_ir))
+                    else:
+                        wz = wz_vis
+                else:
+                    # 视觉被近处遮挡时无缝退化为 4 路红外 PID 兜底
+                    vx = self.cruise_speed
+                    wz = self._compute_pid_wz(err)
 
         self._publish_cmd_vel(vx, wz, vy)
         self._publish_state(vx, vy, wz, err, ir_bits, ev_dist, ev_type, now)

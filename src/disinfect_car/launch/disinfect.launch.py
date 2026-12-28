@@ -65,6 +65,13 @@ def generate_launch_description():
         ),
         Node(
             package='disinfect_car',
+            executable='vision_lane_node',
+            name='vision_lane_node',
+            output='screen',
+            parameters=[params_file],
+        ),
+        Node(
+            package='disinfect_car',
             executable='perception_fusion_node',
             name='perception_fusion_node',
             output='screen',
