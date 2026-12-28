@@ -59,11 +59,12 @@ vision_lane_node:
     lidar_ccw_positive: true
     lidar_x_offset_m: -0.02
     lidar_margin_m: 0.045
-    # 黑胶带提取参数（相对浅色瓷砖背景亮度比 + 物理宽度约束）
+    # 黑胶带提取参数（相对浅色瓷砖背景亮度比 + 物理宽度约束 + 连通跨度去噪）
     dark_ratio_thresh: 0.56
     min_floor_bg_luma: 95.0
     tape_width_min_m: 0.007
-    tape_width_max_m: 0.055
+    tape_width_max_m: 0.042
+    min_component_span_m: 0.065
     lookahead_dist_m: 0.30
     publish_debug_image: true
     debug_rate_hz: 3.0
@@ -122,14 +123,19 @@ perception_fusion_node:
 mission_fsm_node:
   ros__parameters:
     # 正常循迹与遇障减速线速度 (m/s)
-    cruise_speed: 0.18
+    cruise_speed: 0.15
     slow_speed: 0.07
-    cross_speed: 0.16
-    # PID 差速转向参数（根据实车场地微调，ki 默认 0.0 即 PD 控制）
-    kp: 0.85
+    cross_speed: 0.14
+    # 4 路红外辅助 PID 参数（柔和阻尼，适配实车 ~2x 实际转向增益）
+    kp: 0.48
     ki: 0.0
-    kd: 0.18
-    max_angular_z: 1.2
+    kd: 0.08
+    # 视觉为主循迹参数（85% 视觉 + 15% 红外对齐 + 角速度斜率限幅防甩头漂移）
+    vis_kp_lat: 1.35
+    vis_kp_hdg: 0.42
+    vis_ir_weight: 0.15
+    wz_slew_rate: 1.8
+    max_angular_z: 0.65
     # 路口直行保持时间 (s)
     cross_pass_sec: 0.55
     # 丢线短时回正持续时间 (s)，超时触发 P1 红灯停机
@@ -221,6 +227,19 @@ semantic_map_node:
     enable_marker_mapping: false
     scan_downsample_step: 2
     publish_rate_hz: 4.0
+    # 全局道路层 SLAM 净化参数（以视觉为主、红外辅助对齐；对称擦除 + 去孤岛 + 骨架细化 + 毛刺剪枝 + 路口保真）
+    lane_grid_res_m: 0.02
+    lane_map_x_min_m: 0.15
+    lane_map_x_max_m: 0.72
+    lane_map_y_half_m: 0.36
+    lane_max_write_wz_rad: 1.15
+    lane_confirm_score: 1.8
+    lane_confirm_hits: 2
+    lane_clear_decay: 0.22
+    lane_min_component_span_m: 0.14
+    lane_min_component_pixels: 5
+    lane_spur_prune_length_m: 0.18
+    lane_junction_cluster_radius_m: 0.06
 
 astar_nav_node:
   ros__parameters:

@@ -25,6 +25,7 @@ from ros_robot_controller_msgs.msg import PWMServoState, SetPWMServoState
 from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_msgs.msg import String
 
+from disinfect_car.lane_topology import zhang_suen_thinning
 from disinfect_car.topics import (
     TOPIC_CAMERA_DEFAULT,
     TOPIC_GIMBAL_CMD,
@@ -70,7 +71,8 @@ class VisionLaneNode(Node):
         self.declare_parameter('dark_ratio_thresh', 0.56)
         self.declare_parameter('min_floor_bg_luma', 95.0)
         self.declare_parameter('tape_width_min_m', 0.007)
-        self.declare_parameter('tape_width_max_m', 0.055)
+        self.declare_parameter('tape_width_max_m', 0.042)
+        self.declare_parameter('min_component_span_m', 0.065)
         self.declare_parameter('lookahead_dist_m', 0.30)
         self.declare_parameter('publish_debug_image', True)
         self.declare_parameter('debug_rate_hz', 3.0)
@@ -107,6 +109,7 @@ class VisionLaneNode(Node):
         self.min_floor_bg = float(self.get_parameter('min_floor_bg_luma').value)
         self.w_min_px = max(2, int(round(float(self.get_parameter('tape_width_min_m').value) / self.res)))
         self.w_max_px = max(self.w_min_px + 2, int(round(float(self.get_parameter('tape_width_max_m').value) / self.res)))
+        self.min_comp_span_m = float(self.get_parameter('min_component_span_m').value)
         self.lookahead_dist = float(self.get_parameter('lookahead_dist_m').value)
         self.publish_debug = bool(self.get_parameter('publish_debug_image').value)
         self.debug_interval = 1.0 / max(0.5, float(self.get_parameter('debug_rate_hz').value))
@@ -129,6 +132,8 @@ class VisionLaneNode(Node):
         # Precompute morphology kernels
         self._bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29))
         self._open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        bridge_k = max(5, min(11, (self.w_max_px // 2) * 2 + 1))
+        self._junction_bridge_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_k, bridge_k))
 
         # Runtime state
         self._bridge = CvBridge()
@@ -140,6 +145,8 @@ class VisionLaneNode(Node):
         self._cur_yaw = self.yaw_center
         self._last_debug_ts = 0.0
         self._last_proc_ts = 0.0
+        self._last_heading_rad = 0.0
+        self._last_heading_ts = 0.0
         self._frame_count = 0
         self._fps_t0 = time.monotonic()
         self._fps = 0.0
@@ -296,7 +303,8 @@ class VisionLaneNode(Node):
             r_px = int(round((self.x_max - xb) / self.res))
             poly_px.append([c, r_px])
 
-        # Downsampled polygon in base_footprint for map negative clearing
+        # Downsampled closed fan polygon in base_footprint for map negative clearing
+        poly_base.append([round(self.lidar_x_offset, 3), 0.0])
         step = max(1, len(rays) // 16)
         for ang, dist in rays[::step]:
             d_clip = min(dist, self.x_max)
@@ -310,7 +318,10 @@ class VisionLaneNode(Node):
         return (mask > 0), poly_base
 
     def _extract_lane_points(self, clean_mask: np.ndarray) -> Tuple[List[Tuple[float, float]], np.ndarray]:
-        """行列双向扫描提取宽度在 [w_min_px, w_max_px] 内的黑线中心点，兼容直道与 90° 直角弯。"""
+        """行列双向宽度过滤 + 路口中心受控桥接 + Zhang-Suen 单像素骨架提取。
+
+        兼容直道、大弯、90° 直角弯、丁字路口与十字路口，同时剔除粗大阴影与短小杂斑。
+        """
         cand_mask = np.zeros_like(clean_mask)
 
         # 1. Row-wise scan (captures vertical / longitudinal segments)
@@ -339,56 +350,48 @@ class VisionLaneNode(Node):
                 if self.w_min_px <= h <= self.w_max_px:
                     cand_mask[s:e, c] = 255
 
-        # Bridge 1px gaps from step=2 scan and filter tiny isolated specks
+        # 3. 先补 step=2 间隔，再用受 clean_mask 约束的闭运算无损桥接十字/丁字交点核心
+        #    （大面积阴影周遭无细线，cand_mask 为空，因此绝不会被误桥接进来）
         cand_mask = cv2.morphologyEx(cand_mask, cv2.MORPH_CLOSE, self._open_kernel)
+        bridged = cv2.morphologyEx(cand_mask, cv2.MORPH_CLOSE, self._junction_bridge_kernel)
+        cand_mask = cv2.bitwise_and(bridged, clean_mask)
+
+        # 4. 连通域面积与物理跨度过滤（拒绝瓷砖暗斑、孤立短噪点）
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cand_mask, connectivity=8)
         filtered = np.zeros_like(cand_mask)
-        min_area_px = max(35, self.w_min_px * 10)
+        min_area_px = max(45, self.w_min_px * 14)
         for lbl in range(1, num_labels):
             area = int(stats[lbl, cv2.CC_STAT_AREA])
             bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
             bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-            # Must have sufficient area and elongated/continuous extent (>= 3.5cm)
-            if area >= min_area_px and max(bw, bh) >= int(0.035 / self.res):
+            span_m = math.hypot(bw, bh) * self.res
+            if area >= min_area_px and span_m >= self.min_comp_span_m:
                 filtered[labels == lbl] = 255
 
-        # Sample center points on a 1cm grid (every 4 pixels)
+        if not np.any(filtered):
+            return [], filtered
+
+        # 5. 降采样至 5mm/px 后做 Zhang-Suen 单像素骨架化，彻底消除斜线/拐角处点云变厚
+        ds = 2
+        small_w = max(2, self.bev_w // ds)
+        small_h = max(2, self.bev_h // ds)
+        small_mask = cv2.resize(filtered, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        skel_small = zhang_suen_thinning((small_mask > 64).astype(np.uint8) * 255, max_iters=24)
+
+        # 按 ~1.5cm 网格（3 个 5mm 像素）均匀采样单中心线点
         pts: List[Tuple[float, float]] = []
         seen_cells = set()
-
-        for r in range(0, self.bev_h, 4):
-            row = filtered[r, :]
-            if not np.any(row):
+        ys, xs = np.nonzero(skel_small)
+        for rs_i, cs_i in zip(ys.tolist(), xs.tolist()):
+            key = (rs_i // 3, cs_i // 3)
+            if key in seen_cells:
                 continue
-            diff = np.diff(np.concatenate(([0], (row > 0).astype(np.int8), [0])))
-            starts = np.where(diff == 1)[0]
-            ends = np.where(diff == -1)[0]
-            for s, e in zip(starts, ends):
-                if self.w_min_px <= (e - s) <= self.w_max_px:
-                    c_mid = 0.5 * (s + e - 1)
-                    key = (r // 4, int(c_mid) // 4)
-                    if key not in seen_cells:
-                        seen_cells.add(key)
-                        xb = self.x_max - (r + 0.5) * self.res
-                        yb = self.y_half - (c_mid + 0.5) * self.res
-                        pts.append((xb, yb))
-
-        for c in range(0, self.bev_w, 4):
-            col = filtered[:, c]
-            if not np.any(col):
-                continue
-            diff = np.diff(np.concatenate(([0], (col > 0).astype(np.int8), [0])))
-            starts = np.where(diff == 1)[0]
-            ends = np.where(diff == -1)[0]
-            for s, e in zip(starts, ends):
-                if self.w_min_px <= (e - s) <= self.w_max_px:
-                    r_mid = 0.5 * (s + e - 1)
-                    key = (int(r_mid) // 4, c // 4)
-                    if key not in seen_cells:
-                        seen_cells.add(key)
-                        xb = self.x_max - (r_mid + 0.5) * self.res
-                        yb = self.y_half - (c + 0.5) * self.res
-                        pts.append((xb, yb))
+            seen_cells.add(key)
+            r_full = (rs_i + 0.5) * ds
+            c_full = (cs_i + 0.5) * ds
+            xb = self.x_max - r_full * self.res
+            yb = self.y_half - c_full * self.res
+            pts.append((xb, yb))
 
         return pts, filtered
 
@@ -418,12 +421,20 @@ class VisionLaneNode(Node):
             idx = int(np.argmin(np.abs(xs - target_x)))
             x_look, y_look = float(xs[idx]), float(ys[idx])
 
-        # 2. Fit near heading (from lower half of visible lane) using PCA
+        # 2. Fit near heading (from lower half of visible lane) using ambiguity-free PCA
         mid_x = 0.5 * (min_x + max_x)
         near_pts = arr[xs <= max(mid_x, min_x + 0.12)]
         if len(near_pts) < 3:
             near_pts = arr
-        heading_rad = self._pca_heading(near_pts)
+        raw_heading_rad = self._pca_heading(near_pts, y_hint=float(np.mean(ys)), prev_heading=self._last_heading_rad)
+        now_m = time.monotonic()
+        if (now_m - self._last_heading_ts) < 0.6:
+            heading_rad = 0.65 * raw_heading_rad + 0.35 * self._last_heading_rad
+        else:
+            heading_rad = raw_heading_rad
+        heading_rad = max(-math.radians(65.0), min(math.radians(65.0), heading_rad))
+        self._last_heading_rad = heading_rad
+        self._last_heading_ts = now_m
 
         # 3. Classify curve type (STRAIGHT / LEFT_CURVE / RIGHT_CURVE / LEFT_90 / RIGHT_90 / INTERSECTION)
         far_pts = arr[xs >= min(mid_x, max_x - 0.12)]
@@ -448,7 +459,7 @@ class VisionLaneNode(Node):
         return True, x_look, y_look, heading_rad, float(y_look), curve_type
 
     @staticmethod
-    def _pca_heading(pts: np.ndarray) -> float:
+    def _pca_heading(pts: np.ndarray, y_hint: float = 0.0, prev_heading: float = 0.0) -> float:
         mean = np.mean(pts, axis=0)
         centered = pts - mean
         cov = np.cov(centered.T)
@@ -456,9 +467,20 @@ class VisionLaneNode(Node):
             return 0.0
         eigvals, eigvecs = np.linalg.eigh(cov)
         principal = eigvecs[:, int(np.argmax(eigvals))]
-        # Orient vector pointing forward (+x)
-        if principal[0] < 0:
-            principal = -principal
+        # 防止在横向黑线 / 90° 弯道处 principal[0]≈0 引起 ±90° 符号剧烈翻转
+        if abs(principal[0]) >= 0.25:
+            if principal[0] < 0:
+                principal = -principal
+        else:
+            # 近乎垂直于车头的横线：优先按黑线整体偏向（左正右负）定符号，居中则保持连续性
+            if abs(y_hint) > 0.04:
+                desired_sign = 1.0 if y_hint > 0.0 else -1.0
+            elif abs(prev_heading) > math.radians(15.0):
+                desired_sign = 1.0 if prev_heading > 0.0 else -1.0
+            else:
+                return 0.0
+            if principal[1] * desired_sign < 0:
+                principal = -principal
         return float(math.atan2(principal[1], principal[0]))
 
     def _on_image(self, msg: Image) -> None:
@@ -539,8 +561,8 @@ class VisionLaneNode(Node):
         pts, filtered_mask = self._extract_lane_points(clean)
         detected, x_look, y_look, heading_rad, err_m, curve_type = self._analyze_lane_geometry(pts)
 
-        # Downsample points for JSON transport (max 64 pts)
-        step = max(1, len(pts) // 64)
+        # Downsample points for JSON transport (max 120 pts)
+        step = max(1, len(pts) // 120)
         pts_json = [[round(p[0], 3), round(p[1], 3)] for p in pts[::step]]
 
         payload = {

@@ -20,6 +20,7 @@ from std_msgs.msg import String
 
 from disinfect_car.topics import (
     CMD_ESTOP,
+    CMD_ESTOP_CLEAR,
     CMD_MANUAL_OFF,
     CMD_MANUAL_ON,
     CMD_NAV_START,
@@ -76,13 +77,17 @@ class MissionFsmNode(Node):
     def __init__(self) -> None:
         super().__init__('mission_fsm_node')
 
-        self.declare_parameter('cruise_speed', 0.18)
+        self.declare_parameter('cruise_speed', 0.15)
         self.declare_parameter('slow_speed', 0.07)
-        self.declare_parameter('cross_speed', 0.16)
-        self.declare_parameter('kp', 0.85)
+        self.declare_parameter('cross_speed', 0.14)
+        self.declare_parameter('kp', 0.48)
         self.declare_parameter('ki', 0.0)
-        self.declare_parameter('kd', 0.18)
-        self.declare_parameter('max_angular_z', 1.2)
+        self.declare_parameter('kd', 0.08)
+        self.declare_parameter('vis_kp_lat', 1.35)
+        self.declare_parameter('vis_kp_hdg', 0.42)
+        self.declare_parameter('vis_ir_weight', 0.15)
+        self.declare_parameter('wz_slew_rate', 1.8)
+        self.declare_parameter('max_angular_z', 0.65)
         self.declare_parameter('cross_pass_sec', 0.55)
         self.declare_parameter('lost_recover_sec', 1.5)
         self.declare_parameter('lost_recover_angular_z', 0.45)
@@ -114,6 +119,10 @@ class MissionFsmNode(Node):
         self.kp = float(self.get_parameter('kp').value)
         self.ki = float(self.get_parameter('ki').value)
         self.kd = float(self.get_parameter('kd').value)
+        self.vis_kp_lat = float(self.get_parameter('vis_kp_lat').value)
+        self.vis_kp_hdg = float(self.get_parameter('vis_kp_hdg').value)
+        self.vis_ir_weight = max(0.0, min(0.5, float(self.get_parameter('vis_ir_weight').value)))
+        self.wz_slew_rate = max(0.3, float(self.get_parameter('wz_slew_rate').value))
         self.max_wz = float(self.get_parameter('max_angular_z').value)
         self.cross_pass_sec = float(self.get_parameter('cross_pass_sec').value)
         self.lost_recover_sec = float(self.get_parameter('lost_recover_sec').value)
@@ -166,6 +175,7 @@ class MissionFsmNode(Node):
         self._last_err = 0.0
         self._err_integral = 0.0
         self._last_dir = 1.0  # 丢线回正记忆方向
+        self._prev_cmd_wz = 0.0  # 转向角速度斜率限幅状态（防甩头漂移）
 
         self.disinfect_done = 0
         self._estop_latched = False
@@ -236,10 +246,27 @@ class MissionFsmNode(Node):
             self.state = STATE_FAULT_STOP
             self._beep(1800, 0.2, 0.1, 2)
             self.get_logger().warn('收到急停指令 ESTOP，进入 P1 FAULT_STOP')
+        elif cmd in (CMD_ESTOP_CLEAR, 'CANCEL_ESTOP'):
+            self._estop_latched = False
+            self.fault_reason = ''
+            self._last_err = 0.0
+            self._err_integral = 0.0
+            self._prev_cmd_wz = 0.0
+            self._lost_since = 0.0
+            self._obs_stop_since = 0.0
+            self._manual_vel = (0.0, 0.0, 0.0)
+            self._nav_vel = (0.0, 0.0, 0.0)
+            if self.state == STATE_FAULT_STOP:
+                self.state = STATE_IDLE
+                self._set_led('OFF')
+            self._beep(1100, 0.1, 0.05, 1)
+            self.get_logger().info('收到解除急停指令 ESTOP_CLEAR，已解锁并回到安全待机 IDLE（保留任务进度）')
         elif cmd == CMD_START:
             if not self._estop_latched and self.state in (STATE_IDLE, STATE_FINISHED, STATE_MANUAL):
                 self.fault_reason = ''
+                self._last_err = 0.0
                 self._err_integral = 0.0
+                self._prev_cmd_wz = 0.0
                 self._lost_since = 0.0
                 self._obs_stop_since = 0.0
                 self._manual_vel = (0.0, 0.0, 0.0)
@@ -275,7 +302,9 @@ class MissionFsmNode(Node):
             self._estop_latched = False
             self.fault_reason = ''
             self.disinfect_done = 0
+            self._last_err = 0.0
             self._err_integral = 0.0
+            self._prev_cmd_wz = 0.0
             self._lost_since = 0.0
             self._cross_until = 0.0
             self._disinfect_until = 0.0
@@ -354,6 +383,13 @@ class MissionFsmNode(Node):
         twist.linear.y = float(vy)
         twist.angular.z = float(wz)
         self.cmd_vel_pub.publish(twist)
+
+    def _slew_limit_wz(self, target_wz: float) -> float:
+        """转向角速度斜率限幅，消除瞬间反向扭矩导致的麦轮甩头与侧滑漂移。"""
+        max_step = self.wz_slew_rate * self.dt
+        delta = max(-max_step, min(max_step, target_wz - self._prev_cmd_wz))
+        self._prev_cmd_wz = max(-self.max_wz, min(self.max_wz, self._prev_cmd_wz + delta))
+        return self._prev_cmd_wz
 
     def _compute_pid_wz(self, err: float) -> float:
         """PID 差速转向计算：err 左负右正 -> wz 正为左转、负为右转。"""
@@ -542,9 +578,16 @@ class MissionFsmNode(Node):
                 self.state = STATE_OBS_SLOW
                 self._set_led('YELLOW')
                 vx = self.slow_speed
-                wz = self._compute_pid_wz(err)
+                if vis_lane_ok:
+                    wz_raw = max(
+                        -self.max_wz,
+                        min(self.max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
+                    )
+                else:
+                    wz_raw = self._compute_pid_wz(err)
+                wz = self._slew_limit_wz(wz_raw)
 
-            # P4：正常循迹（视觉前馈为主 + 4 路红外贴身微调/兜底） / 路口直行 / 短时丢线回正
+            # P4：正常循迹（视觉前馈为主 85% + 4 路红外轻度对齐 15%） / 路口直行 / 短时丢线回正
             elif is_cross or now < self._cross_until:
                 self._obs_stop_since = 0.0
                 if is_cross:
@@ -552,38 +595,48 @@ class MissionFsmNode(Node):
                 self.state = STATE_CROSS_PASS
                 self._set_led('GREEN')
                 vx = self.cross_speed
-                wz = 0.0
+                wz = self._slew_limit_wz(0.0)
             elif both_lost:
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('YELLOW')
                 vx = 0.0
-                wz = -self._last_dir * self.lost_recover_wz
+                wz = self._slew_limit_wz(-self._last_dir * self.lost_recover_wz)
             else:
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('GREEN')
                 if vis_lane_ok:
-                    # 视觉 Pure Pursuit 前馈 + 航向角前馈（提前应对弯道与 90° 直角弯）
-                    wz_vis = max(-self.max_wz, min(self.max_wz, 2.8 * vis_err_m + 0.9 * vis_heading_rad))
-                    if abs(vis_err_m) > 0.02:
+                    # 柔和视觉 Pure Pursuit + 航向角前馈（匹配实车 ~2x 实际转向增益，防甩头漂移）
+                    wz_vis = max(
+                        -self.max_wz,
+                        min(self.max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
+                    )
+                    if abs(vis_err_m) > 0.025:
                         self._last_dir = -1.0 if vis_err_m > 0.0 else 1.0
-                    if vis_curve in ('LEFT_90', 'RIGHT_90'):
-                        vx = max(self.slow_speed, self.cruise_speed * 0.55)
-                    elif vis_curve in ('LEFT_CURVE', 'RIGHT_CURVE'):
-                        vx = max(self.slow_speed, self.cruise_speed * 0.78)
-                    else:
-                        vx = self.cruise_speed
-                    if not is_lost:
+                    if not is_lost and self.vis_ir_weight > 0.0:
                         wz_ir = self._compute_pid_wz(err)
-                        wz = max(-self.max_wz, min(self.max_wz, 0.75 * wz_vis + 0.25 * wz_ir))
+                        wz_raw = (1.0 - self.vis_ir_weight) * wz_vis + self.vis_ir_weight * wz_ir
                     else:
-                        wz = wz_vis
+                        wz_raw = wz_vis
+                    wz = self._slew_limit_wz(wz_raw)
+                    if vis_curve in ('LEFT_90', 'RIGHT_90'):
+                        base_vx = self.slow_speed
+                    elif vis_curve in ('LEFT_CURVE', 'RIGHT_CURVE'):
+                        base_vx = max(self.slow_speed, self.cruise_speed * 0.72)
+                    else:
+                        base_vx = self.cruise_speed
+                    # 转向越急线速度越柔和，避免弯道麦轮侧滑甩尾
+                    turn_ratio = abs(wz) / max(0.1, self.max_wz)
+                    vx = max(self.slow_speed, base_vx * (1.0 - 0.55 * turn_ratio))
                 else:
-                    # 视觉被近处遮挡时无缝退化为 4 路红外 PID 兜底
-                    vx = self.cruise_speed
-                    wz = self._compute_pid_wz(err)
+                    # 视觉暂不可用时平滑退化为 4 路红外 PID 兜底
+                    wz = self._slew_limit_wz(self._compute_pid_wz(err))
+                    turn_ratio = abs(wz) / max(0.1, self.max_wz)
+                    vx = max(self.slow_speed, self.cruise_speed * (1.0 - 0.50 * turn_ratio))
 
+        if self.state not in (STATE_LINE_FOLLOW, STATE_OBS_SLOW, STATE_CROSS_PASS):
+            self._prev_cmd_wz = 0.0
         self._publish_cmd_vel(vx, wz, vy)
         self._publish_state(vx, vy, wz, err, ir_bits, ev_dist, ev_type, now)
 

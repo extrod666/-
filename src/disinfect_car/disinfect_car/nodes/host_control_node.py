@@ -29,6 +29,7 @@ from std_msgs.msg import String
 
 from disinfect_car.topics import (
     CMD_ESTOP,
+    CMD_ESTOP_CLEAR,
     CMD_MANUAL_OFF,
     CMD_MANUAL_ON,
     CMD_RESET,
@@ -64,7 +65,10 @@ except ImportError:
     CvBridge = None
     HAS_CV = False
 
-VALID_FSM_CMDS = {CMD_START, CMD_ESTOP, CMD_RESET, CMD_MANUAL_ON, CMD_MANUAL_OFF}
+VALID_FSM_CMDS = {
+    CMD_START, CMD_ESTOP, CMD_ESTOP_CLEAR, 'CANCEL_ESTOP',
+    CMD_RESET, CMD_MANUAL_ON, CMD_MANUAL_OFF,
+}
 
 
 class _StreamTracker:
@@ -184,7 +188,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <button onclick="zoomMap(0.8)">- 缩小</button>
           <button onclick="resetView()">居中重置</button>
           <button class="b-reset" onclick="clearMapTracks()">清空轨迹/标记</button>
-          <button class="b-estop" onclick="resetSlamMap()">🔄 重新建图 (重置SLAM)</button>
+          <button id="resetSlamBtn" class="b-estop" onclick="resetSlamMap()">🔄 重新建图 (重置SLAM)</button>
           <button class="b-manual" onclick="exportMapPng()">导出地图 PNG</button>
         </div>
         <div style="font-size:12px; color:var(--muted); display:flex; gap:12px; align-items:center;">
@@ -220,6 +224,7 @@ INDEX_HTML = """<!DOCTYPE html>
         <button class="b-reset" onclick="sendCmd('MANUAL_OFF')">退出遥控</button>
         <button class="b-reset" onclick="sendCmd('RESET')">复位清零 (RESET)</button>
         <button class="b-estop" onclick="sendCmd('ESTOP')">急停 (ESTOP)</button>
+        <button class="b-start" onclick="sendCmd('ESTOP_CLEAR')">✅ 解除急停</button>
       </div>
       <div id="navHint" class="hint" style="margin:0 0 8px; color:#c4b5fd;">
         A* 导航：请先点击地图上方“标记目标点”，再在地图上单击目标位置。
@@ -444,16 +449,28 @@ async function clearMapTracks() {
   await sendNav('CLEAR');
 }
 
+let slamResetBusy = false;
 async function resetSlamMap() {
+  if (slamResetBusy) return;
+  slamResetBusy = true;
+  const btn = document.getElementById('resetSlamBtn');
+  if (btn) btn.disabled = true;
   gridImg = null;
   gridImgLoaded = false;
   gridImgSeq = -1;
   document.getElementById('mapMeta').textContent = '正在重启 SLAM 重新建图，请稍候 2~3 秒...';
-  await fetch('/api/map/cmd', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({cmd: 'RESET_SLAM'})
-  }).catch(()=>{});
-  await sendNav('CLEAR');
+  try {
+    await fetch('/api/map/cmd', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({cmd: 'RESET_SLAM'})
+    }).catch(()=>{});
+    await sendNav('CLEAR');
+  } finally {
+    setTimeout(() => {
+      slamResetBusy = false;
+      if (btn) btn.disabled = false;
+    }, 3500);
+  }
 }
 
 function exportMapPng() {
@@ -599,19 +616,38 @@ function drawMap() {
     }
   }
 
-  // 4.5) 视觉 + 红外融合全局【道路走廊 + 黑线轨道】（2.5cm 精细地图层）
+  // 4.5) 视觉 + 红外融合净化全局【道路走廊 + 单像素骨架黑线 + 丁字/十字路口】
+  const vSegs = latestMap.lane_segments || [];
   const vLane = latestMap.vision_lane_pts || [];
-  if (vLane.length > 0) {
-    // 第一遍：半透明绿色铺出已识别可通行道路走廊（约 18cm 宽）
-    const roadR = Math.max(6, 0.09 * mapScale);
-    ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
-    for (let i = 0; i < vLane.length; i++) {
-      const [px, py] = w2c(vLane[i][0], vLane[i][1]);
-      ctx.beginPath(); ctx.arc(px, py, roadR, 0, Math.PI * 2); ctx.fill();
+  if (vSegs.length > 0) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    // 第一遍：平滑连续半透明道路走廊（约 14cm 宽，不再用散点圆团放大噪点）
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.20)';
+    ctx.lineWidth = Math.max(8, 0.14 * mapScale);
+    ctx.beginPath();
+    for (let s = 0; s < vSegs.length; s++) {
+      const seg = vSegs[s];
+      if (!seg || seg.length < 2) continue;
+      for (let i = 0; i < seg.length; i++) {
+        const [px, py] = w2c(seg[i][0], seg[i][1]);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
     }
-    // 第二遍：青色描边 + 深黑线芯，醒目突出黑胶带真实走向与形状
-    const outerPx = Math.max(5, Math.ceil(0.036 * mapScale));
-    const innerPx = Math.max(2.5, Math.ceil(0.018 * mapScale));
+    ctx.stroke();
+
+    // 第二遍：青色描边 + 细锐深黑线芯（真实 1.5~2cm 胶带质感）
+    ctx.strokeStyle = 'rgba(6, 182, 212, 0.88)';
+    ctx.lineWidth = Math.max(3.5, 0.026 * mapScale);
+    ctx.stroke();
+    ctx.strokeStyle = '#090d16';
+    ctx.lineWidth = Math.max(1.8, 0.014 * mapScale);
+    ctx.stroke();
+    ctx.restore();
+  } else if (vLane.length > 0) {
+    const outerPx = Math.max(3.5, Math.ceil(0.024 * mapScale));
+    const innerPx = Math.max(1.8, Math.ceil(0.014 * mapScale));
     for (let i = 0; i < vLane.length; i++) {
       const [wx, wy, conf] = vLane[i];
       const [px, py] = w2c(wx, wy);
@@ -621,22 +657,35 @@ function drawMap() {
       ctx.fillRect(px - innerPx / 2, py - innerPx / 2, innerPx, innerPx);
     }
   }
-  // 当前帧实时视觉识别黑线（高亮荧光绿折线 + 道路前沿高亮）
+  // 4.6) 识别到的道路语义路口（丁字路口 T / 十字路口 +）
+  const vJuncs = latestMap.lane_junctions || [];
+  for (let i = 0; i < vJuncs.length; i++) {
+    const jk = vJuncs[i];
+    const [px, py] = w2c(jk.x, jk.y);
+    const isCross = jk.type === 'CROSSROAD';
+    ctx.save();
+    ctx.fillStyle = isCross ? '#a855f7' : '#f59e0b';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(px, py, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(isCross ? '+' : 'T', px, py + 0.5);
+    ctx.restore();
+  }
+  // 当前帧实时视觉识别黑线（高亮荧光绿细点）
   const vLive = latestMap.vision_lane_live || [];
   if (vLive.length > 0) {
     ctx.save();
-    // 实时道路前沿微光
-    const liveRoadR = Math.max(7, 0.095 * mapScale);
-    ctx.fillStyle = 'rgba(52, 211, 153, 0.22)';
-    for (let i = 0; i < vLive.length; i++) {
-      const [px, py] = w2c(vLive[i][0], vLive[i][1]);
-      ctx.beginPath(); ctx.arc(px, py, liveRoadR, 0, Math.PI * 2); ctx.fill();
-    }
-    // 实时黑线绿点高亮
     ctx.fillStyle = '#34d399';
     for (let i = 0; i < vLive.length; i++) {
       const [px, py] = w2c(vLive[i][0], vLive[i][1]);
-      ctx.beginPath(); ctx.arc(px, py, 2.8, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(px, py, 2.2, 0, Math.PI * 2); ctx.fill();
     }
     ctx.restore();
   }
@@ -754,8 +803,9 @@ async function pollMap() {
     const p = data.pose;
     const slamTag = data.slam_ready ? 'SLAM已建图' : '等待SLAM(/map)';
     const gCells = (data.vision_lane_pts || []).length;
+    const gJuncs = (data.lane_junctions || []).length;
     document.getElementById('mapMeta').textContent =
-      `坐标系:${data.frame} (${slamTag}) | 位姿:(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.yaw_deg.toFixed(1)}°) | 全局黑线格:${gCells}`;
+      `坐标系:${data.frame} (${slamTag}) | 位姿:(${p.x.toFixed(2)}, ${p.y.toFixed(2)}, ${p.yaw_deg.toFixed(1)}°) | 净化骨架点:${gCells} | 路口:${gJuncs}`;
     const nav = data.nav || {};
     if (nav.message) {
       const distTxt = nav.goal ? ` | 距目标 ${Number(nav.dist_to_goal_m || 0).toFixed(2)}m` : '';
@@ -884,6 +934,8 @@ class HostControlNode(Node):
         self.stale_timeout = float(self.get_parameter('stale_timeout_sec').value)
 
         self._lock = threading.Lock()
+        self._slam_restart_lock = threading.Lock()
+        self._last_slam_restart_ts = 0.0
         self._trackers: Dict[str, _StreamTracker] = {
             'fsm': _StreamTracker(),
             'ir': _StreamTracker(),
@@ -1037,15 +1089,34 @@ class HostControlNode(Node):
         return True
 
     def _restart_slam_async(self) -> None:
-        """在后台重启 slam_toolbox，彻底清空旧地图并以当前位置重新建图。"""
+        """在后台串行重启 slam_toolbox（带互斥锁与彻底清场），严防双 SLAM 实例并发打架。"""
+        if not self._slam_restart_lock.acquire(blocking=False):
+            self.get_logger().warn('[上位机] SLAM 正在重启中，已忽略重复 RESET_SLAM 请求')
+            return
         try:
-            # 1) 独立调用 pkill 精确结束旧 slam_toolbox，避免 bash -lc 自杀
-            subprocess.run(
-                ['pkill', '-f', 'lib/slam_toolbox/sync_slam_toolbox_node'],
-                check=False,
-            )
-            time.sleep(1.0)
-            # 2) 重新拉起新的 slam_toolbox 实例
+            now = time.monotonic()
+            if (now - self._last_slam_restart_ts) < 3.0:
+                self.get_logger().warn('[上位机] 距离上次 SLAM 重启不足 3s，已防抖忽略')
+                return
+            self._last_slam_restart_ts = now
+
+            # 1) 杀掉所有旧 slam_toolbox 包装及主进程，并轮询确认全部退出
+            subprocess.run(['pkill', '-f', 'sync_slam_toolbox_node'], check=False)
+            for _ in range(15):
+                chk = subprocess.run(
+                    ['pgrep', '-f', 'sync_slam_toolbox_node'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if chk.returncode != 0:
+                    break
+                time.sleep(0.2)
+            else:
+                subprocess.run(['pkill', '-9', '-f', 'sync_slam_toolbox_node'], check=False)
+                time.sleep(0.3)
+
+            # 2) 重新拉起唯一的 slam_toolbox 实例
             start_cmd = (
                 'source /opt/ros/humble/setup.bash; '
                 '[ -f /home/ubuntu/ros2_ws/install/setup.bash ] && source /home/ubuntu/ros2_ws/install/setup.bash; '
@@ -1060,9 +1131,11 @@ class HostControlNode(Node):
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            self.get_logger().info('[上位机] 已重启 slam_toolbox 以重新建图')
+            self.get_logger().info('[上位机] 已干净重启唯一 slam_toolbox 实例以重新建图')
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f'重启 slam_toolbox 失败: {exc}')
+        finally:
+            self._slam_restart_lock.release()
 
     def send_map_cmd(self, cmd: str) -> bool:
         cmd_u = cmd.strip().upper()

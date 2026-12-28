@@ -65,6 +65,7 @@ STATE_FINISHED = 'FINISHED'         # P5 完工：消杀达标 + 终点停车
 # ---------- 远程控制指令 ----------
 CMD_START = 'START'
 CMD_ESTOP = 'ESTOP'
+CMD_ESTOP_CLEAR = 'ESTOP_CLEAR'
 CMD_RESET = 'RESET'
 CMD_MANUAL_ON = 'MANUAL_ON'
 CMD_MANUAL_OFF = 'MANUAL_OFF'
