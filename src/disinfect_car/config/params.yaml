@@ -25,12 +25,22 @@ vision_marker_node:
   ros__parameters:
     # 摄像头彩色图话题（Day 1 用 ros2 topic list 确认实际前缀）
     camera_topic: "/ascamera/camera_publisher/rgb0/image"
-    # 相机水平视场角（度），用于估算目标水平方位角
-    camera_hfov_deg: 60.0
-    # 是否发布带检测框的调试图像
+    # 相机水平视场角（度），按 MentorPi 出厂内参 fx=473.45 校准为 68°
+    camera_hfov_deg: 68.0
+    # 地面三色小球物理直径 (m)，按实测 4.2cm 泡沫球校准单目测距与透视尺寸一致性
+    ball_diameter_m: 0.042
+    # 相机相对地面外参（低头俯视地面，用于球底地面投影测距与远处消防箱/大色块剔除）
+    cam_x_m: 0.10
+    cam_h_m: 0.135
+    cam_pitch_deg: 31.0
+    # 地面 ROI 顶部截断比例（裁掉画面顶部 22% 墙面/柜体/远处消防箱，专注近中距地面区域）
+    roi_top_ratio: 0.22
+    # 视觉侧最大有效识别距离 (m)，超过该距离的目标直接过滤不输出
+    max_detect_dist_m: 0.45
+    # 是否发布带检测框与距离标注的调试图像
     publish_debug_image: true
-    # 连续命中确认帧数（防单帧反光误报）
-    confirm_frames: 2
+    # 连续命中确认帧数（4 帧约 0.15~0.2s，滤除瞬时反光与运动拖影）
+    confirm_frames: 4
 
 vision_lane_node:
   ros__parameters:
@@ -106,13 +116,18 @@ perception_fusion_node:
     # 左右侧辅助测距扇区范围（度），用于绕障方向选择与调试显示
     side_sector_min_deg: 25.0
     side_sector_max_deg: 75.0
-    # 视觉与雷达双向校核的方位角匹配半宽（度）
-    match_half_angle_deg: 10.0
+    # 视觉与雷达高度差交叉校核的方位角匹配半宽（度）
+    match_half_angle_deg: 12.0
     # 普通障碍物减速距离 / 停车距离（米）
     obs_slow_dist_m: 0.55
     obs_stop_dist_m: 0.30
-    # 立式标识牌有效校核最大距离（米）
-    marker_max_dist_m: 1.00
+    # 地面三色消杀球有效识别最大距离 (m)（缩近至 42cm，屏蔽远处消防箱与地面远端倒影）
+    marker_max_dist_m: 0.42
+    # 激光雷达同方位反向校核距离阈值 (m)：小于此值判定为高大立体障碍物而非地面低矮小球
+    marker_lidar_clear_dist_m: 0.50
+    # 三色小球语义分配：红/蓝=待消杀区，绿=达标后终点完工区
+    disinfect_ball_colors: ["RED", "BLUE"]
+    finish_ball_colors: ["GREEN"]
     # 视觉消息超时时间（秒）
     vision_timeout_sec: 0.6
     # 雷达消息超时时间（秒）
@@ -177,24 +192,37 @@ mission_fsm_node:
     # 传感器看门狗：运行态下红外或融合数据超时则自动安全停机
     enable_watchdog: true
     sensor_timeout_sec: 1.0
-    # 消杀牌 / 终点牌停车距离阈值 (m)，建议略大于 obs_stop_dist_m
-    marker_stop_dist_m: 0.45
-    # 单点模拟消杀延时 (s) 与消杀后冷却锁定时间 (s)
+    # 消杀球 / 终点球停车触发距离阈值 (m)（缩近至 32cm，贴近目标再停车消杀，避免远处误停）
+    marker_stop_dist_m: 0.32
+    # 发现消杀球时的减速靠近距离与速度（32~42cm 短距减速逼近，提高近距稳定性）
+    marker_approach_dist_m: 0.42
+    marker_approach_speed: 0.10
+    # 单点模拟消杀延时 (s) 与消杀后冷却锁定时间 (s)（5.5s 确保彻底驶离当前小球不二次触发）
     disinfect_duration_sec: 3.0
-    disinfect_cooldown_sec: 3.0
-    # 预设消杀点数目标
-    disinfect_goal: 3
+    disinfect_cooldown_sec: 5.5
+    # 预设消杀点数目标（默认 2 个：红球 + 蓝球；完成后遇绿球自动停车完工）
+    disinfect_goal: 2
     # 遇障减速/停车距离（与 fusion 保持一致）
     obs_slow_dist_m: 0.55
     obs_stop_dist_m: 0.30
     # 超声波近距防撞急停保险开关（暂置 false，避免超声波噪声误触发）
     enable_ultrasonic_estop: false
-    # 消杀点/终点自动触发开关（暂置 false，待与老师确认具体目标形式后再开启）
-    enable_marker_disinfect: false
-    # 进阶：麦轮横向绕障开关（false=遇障黄灯待命直至移除；true=停等超时后麦轮侧移绕障）
-    enable_obstacle_detour: false
-    obs_detour_wait_sec: 2.5
-    obs_detour_lateral_speed: 0.12
+    # 消杀点/终点自动触发开关（已启用：视觉+激光高度差交叉校核地面三色小球）
+    enable_marker_disinfect: true
+    # 进阶：麦轮 4 阶段闭环绕障回线开关（true=近距黄灯停等 1s 后自动选空侧平移绕障并踩红外黑线归位）
+    enable_obstacle_detour: true
+    obs_detour_wait_sec: 1.0
+    obs_detour_min_side_m: 0.35
+    obs_detour_lateral_speed: 0.14
+    obs_detour_pass_speed: 0.12
+    obs_detour_clear_dist_m: 0.52
+    obs_detour_extra_shift_sec: 0.45
+    obs_detour_max_shift_sec: 2.0
+    obs_detour_min_pass_sec: 1.6
+    obs_detour_max_pass_sec: 3.2
+    obs_detour_flank_clear_dist_m: 0.48
+    obs_detour_max_return_sec: 2.6
+    obs_detour_settle_sec: 0.15
     obs_detour_duration_sec: 1.8
     # 上位机手动遥控安全参数（超时未收到遥控心跳自动归零停车）
     manual_cmd_timeout_sec: 0.6

@@ -44,23 +44,35 @@ class VisionMarkerNode(Node):
         super().__init__('vision_marker_node')
 
         self.declare_parameter('camera_topic', TOPIC_CAMERA_DEFAULT)
-        self.declare_parameter('camera_hfov_deg', 60.0)
+        self.declare_parameter('camera_hfov_deg', 68.0)
+        self.declare_parameter('ball_diameter_m', 0.042)
+        self.declare_parameter('cam_x_m', 0.10)
+        self.declare_parameter('cam_h_m', 0.135)
+        self.declare_parameter('cam_pitch_deg', 31.0)
+        self.declare_parameter('roi_top_ratio', 0.22)
+        self.declare_parameter('max_detect_dist_m', 0.45)
         self.declare_parameter('publish_debug_image', True)
-        self.declare_parameter('confirm_frames', 2)
-        self.declare_parameter('min_area', 1200)
-        self.declare_parameter('max_area', 45000)
-        self.declare_parameter('min_radius', 20)
-        self.declare_parameter('red_hsv_low1', [0, 130, 55])
-        self.declare_parameter('red_hsv_high1', [12, 255, 255])
-        self.declare_parameter('red_hsv_low2', [158, 130, 55])
+        self.declare_parameter('confirm_frames', 4)
+        self.declare_parameter('min_area', 650)
+        self.declare_parameter('max_area', 28000)
+        self.declare_parameter('min_radius', 15)
+        self.declare_parameter('red_hsv_low1', [0, 120, 75])
+        self.declare_parameter('red_hsv_high1', [10, 255, 255])
+        self.declare_parameter('red_hsv_low2', [162, 120, 75])
         self.declare_parameter('red_hsv_high2', [179, 255, 255])
-        self.declare_parameter('green_hsv_low', [55, 115, 120])
-        self.declare_parameter('green_hsv_high', [100, 255, 255])
-        self.declare_parameter('blue_hsv_low', [115, 145, 200])
-        self.declare_parameter('blue_hsv_high', [148, 255, 255])
+        self.declare_parameter('green_hsv_low', [58, 105, 90])
+        self.declare_parameter('green_hsv_high', [102, 255, 255])
+        self.declare_parameter('blue_hsv_low', [102, 135, 100])
+        self.declare_parameter('blue_hsv_high', [145, 255, 255])
 
         self.camera_topic = str(self.get_parameter('camera_topic').value)
         self.hfov_deg = float(self.get_parameter('camera_hfov_deg').value)
+        self.ball_diameter_m = max(0.02, float(self.get_parameter('ball_diameter_m').value))
+        self.cam_x_m = float(self.get_parameter('cam_x_m').value)
+        self.cam_h_m = max(0.05, float(self.get_parameter('cam_h_m').value))
+        self.cam_pitch_rad = math.radians(float(self.get_parameter('cam_pitch_deg').value))
+        self.roi_top_ratio = max(0.0, min(0.7, float(self.get_parameter('roi_top_ratio').value)))
+        self.max_detect_dist_m = max(0.20, float(self.get_parameter('max_detect_dist_m').value))
         self.pub_debug = bool(self.get_parameter('publish_debug_image').value)
         self.confirm_frames = max(1, int(self.get_parameter('confirm_frames').value))
         self.min_area = float(self.get_parameter('min_area').value)
@@ -79,6 +91,7 @@ class VisionMarkerNode(Node):
         self.bridge = CvBridge()
         self.k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self.k17 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
 
         self._last_frame_ts = 0.0
         self._fps = 0.0
@@ -95,15 +108,101 @@ class VisionMarkerNode(Node):
     def _angle_from_cx(self, cx: float, width: int) -> float:
         return ((cx - width * 0.5) / max(1.0, width * 0.5)) * (self.hfov_deg * 0.5)
 
-    def _detect_red(self, hsv: np.ndarray, width: int) -> Optional[Dict[str, Any]]:
+    def _ground_geom_check(
+        self, cx: float, cy: float, radius_px: float, width: int, height: int
+    ) -> Optional[float]:
+        """地面透视几何一致性校验与测距：
+        1. 球底触地点必须落在地面俯角 >= 10° 区域（剔除墙面/远处消防箱）；
+        2. 实测像素半径 r 必须与 4.2cm 球体在该地面距离下的理论透视半径 r_exp 匹配（0.48~1.85 倍），
+           彻底剔除远处大色块（消防箱）与大面积地面倒影；
+        3. 测距以地面投影为主（禁止远处大色块凭大半径伪装近距），超过 max_detect_dist_m 直接拒绝。
+        """
+        half_rad = math.radians(max(10.0, self.hfov_deg) * 0.5)
+        f_px = (max(1.0, float(width)) * 0.5) / max(1e-3, math.tan(half_rad))
+
+        v_bot = min(float(height - 1), float(cy) + float(radius_px))
+        alpha = math.atan((v_bot - height * 0.5) / max(1.0, f_px))
+        theta = self.cam_pitch_rad + alpha
+        if theta < math.radians(10.0):
+            return None
+
+        x_cam = self.cam_h_m / math.tan(theta)
+        y_cam = x_cam * ((float(cx) - width * 0.5) / max(1.0, f_px))
+        ground_dist = math.hypot(self.cam_x_m + x_cam, y_cam)
+        d_3d_cam = math.sqrt(x_cam * x_cam + y_cam * y_cam + self.cam_h_m * self.cam_h_m)
+        r_expected = (f_px * self.ball_diameter_m) / max(0.05, 2.0 * d_3d_cam)
+        size_ratio = float(radius_px) / max(1.0, r_expected)
+        if size_ratio < 0.48 or size_ratio > 1.85:
+            return None
+
+        radius_dist = self.cam_x_m + (f_px * self.ball_diameter_m) / max(2.0, 2.0 * float(radius_px))
+        dist = round(max(0.08, 0.65 * ground_dist + 0.35 * radius_dist), 3)
+        if dist > self.max_detect_dist_m:
+            return None
+        return dist
+
+    def _verify_ball_optics(
+        self,
+        hsv: np.ndarray,
+        bgr: np.ndarray,
+        grad: np.ndarray,
+        inner_mask: np.ndarray,
+        rim_mask: np.ndarray,
+        outer_mask: np.ndarray,
+        color: str,
+    ) -> bool:
+        """光学反倒影校验：区分实体哑光 3D 泡沫小球与地面光泽倒影/色块。
+        实体小球特征：内部高饱和、与周围瓷砖饱和度阶跃大、球体轮廓边缘锐利（高梯度）、主通道纯度高；
+        地面倒影特征：混入地砖白光导致饱和度偏低、边缘模糊柔化（低梯度）、与周边色度差小。
+        """
+        in_pts = inner_mask > 0
+        if int(np.count_nonzero(in_pts)) < 80:
+            return False
+
+        med_s = float(np.median(hsv[:, :, 1][in_pts]))
+        out_pts = outer_mask > 0
+        out_s = float(np.median(hsv[:, :, 1][out_pts])) if np.any(out_pts) else 0.0
+        rim_pts = rim_mask > 0
+        rim_g = float(np.mean(grad[rim_pts])) if np.any(rim_pts) else 0.0
+
+        b_v = bgr[:, :, 0][in_pts].astype(np.int16)
+        g_v = bgr[:, :, 1][in_pts].astype(np.int16)
+        r_v = bgr[:, :, 2][in_pts].astype(np.int16)
+
+        if color == 'RED':
+            if med_s < 140.0 or (med_s - out_s) < 55.0 or rim_g < 24.0:
+                return False
+            if float(np.median(r_v - g_v)) < 65.0 or float(np.median(r_v - b_v)) < 45.0:
+                return False
+        elif color == 'GREEN':
+            if med_s < 125.0 or (med_s - out_s) < 55.0 or rim_g < 18.0:
+                return False
+            if float(np.median(g_v - r_v)) < 35.0:
+                return False
+        elif color == 'BLUE':
+            if med_s < 135.0 or (med_s - out_s) < 50.0 or rim_g < 18.0:
+                return False
+            if float(np.median(b_v - g_v)) < 45.0 or float(np.median(b_v - r_v)) < 25.0:
+                return False
+        return True
+
+    def _detect_red(
+        self, hsv: np.ndarray, bgr: np.ndarray, grad: np.ndarray, width: int, height: int
+    ) -> Optional[Dict[str, Any]]:
+        """红球检测：严格红通道纯度 + 实心凸圆几何 + 3D透视尺寸一致性 + 防地面倒影光学校验。"""
         mask = cv2.bitwise_or(
             cv2.inRange(hsv, self.red_l1, self.red_h1),
             cv2.inRange(hsv, self.red_l2, self.red_h2),
         )
+        b_ch, g_ch, r_ch = cv2.split(bgr)
+        r16 = r_ch.astype(np.int16)
+        red_dom = ((r16 - b_ch.astype(np.int16) >= 35) & (r16 - g_ch.astype(np.int16) >= 45)).astype(np.uint8) * 255
+        mask = cv2.bitwise_and(mask, red_dom)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.k5)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k7)
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        roi_top_y = height * self.roi_top_ratio
         best: Optional[Dict[str, Any]] = None
         for cnt in cnts:
             area = float(cv2.contourArea(cnt))
@@ -112,14 +211,42 @@ class VisionMarkerNode(Node):
             perim = float(cv2.arcLength(cnt, True))
             if perim <= 1e-3:
                 continue
+            hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+            solidity = area / max(1.0, hull_area)
+            if solidity < 0.80:
+                continue
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            aspect = bw / max(1.0, float(bh))
+            if aspect < 0.65 or aspect > 1.65:
+                continue
+            # 矩形占空比：圆约为 pi/4≈0.785，剔除 >0.89 的方形色块/消防箱及 <0.52 的散乱倒影
+            extent = area / max(1.0, float(bw * bh))
+            if extent < 0.52 or extent > 0.89:
+                continue
             circ = (4.0 * math.pi * area) / (perim * perim)
             (cx, cy), radius = cv2.minEnclosingCircle(cnt)
             if radius < self.min_radius:
                 continue
-            fill = area / (math.pi * radius * radius)
-            if circ < 0.45 or fill < 0.45:
+            if aspect > 1.35:
+                cy = y + radius * 0.90
+            if cy < roi_top_y:
                 continue
-            score = area * (0.5 * circ + 0.5 * fill)
+            fill = area / (math.pi * radius * radius)
+            if circ < 0.50 or fill < 0.50:
+                continue
+            dist_m = self._ground_geom_check(cx, cy, radius, width, height)
+            if dist_m is None:
+                continue
+
+            cm = np.zeros((height, width), dtype=np.uint8)
+            cv2.drawContours(cm, [cnt], -1, 255, -1)
+            rm = np.zeros((height, width), dtype=np.uint8)
+            cv2.drawContours(rm, [cnt], -1, 255, 3)
+            outer = cv2.subtract(cv2.dilate(cm, self.k17), cv2.dilate(cm, self.k5))
+            if not self._verify_ball_optics(hsv, bgr, grad, cm, rm, outer, 'RED'):
+                continue
+
+            score = area * (0.4 * circ + 0.3 * fill + 0.3 * solidity)
             if best is None or score > best['score']:
                 best = {
                     'color': 'RED',
@@ -127,35 +254,66 @@ class VisionMarkerNode(Node):
                     'cy': round(float(cy), 1),
                     'r': round(float(radius), 1),
                     'angle_deg': round(self._angle_from_cx(cx, width), 2),
+                    'dist_m': dist_m,
                     'area': int(area),
-                    'conf': round(min(1.0, 0.5 * circ + 0.5 * fill), 3),
+                    'conf': round(min(1.0, 0.4 * circ + 0.3 * fill + 0.3 * solidity), 3),
                     'score': score,
                 }
         return best
 
-    def _detect_green(self, hsv: np.ndarray, width: int) -> Optional[Dict[str, Any]]:
-        """绿球检测：球体下半截可能受蓝灯照射，允许上半拱形轮廓定位整球。"""
+    def _detect_green(
+        self, hsv: np.ndarray, bgr: np.ndarray, grad: np.ndarray, width: int, height: int
+    ) -> Optional[Dict[str, Any]]:
+        """绿球检测：凸圆几何 + 透视尺寸一致性 + 光学反倒影校验。"""
         mask = cv2.inRange(hsv, self.green_l, self.green_h)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.k5)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k7)
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        roi_top_y = height * self.roi_top_ratio
         best: Optional[Dict[str, Any]] = None
         for cnt in cnts:
             area = float(cv2.contourArea(cnt))
             if area < self.min_area or area > self.max_area:
                 continue
+            perim = float(cv2.arcLength(cnt, True))
+            if perim <= 1e-3:
+                continue
+            hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+            solidity = area / max(1.0, hull_area)
+            if solidity < 0.78:
+                continue
             x, y, bw, bh = cv2.boundingRect(cnt)
             aspect = bw / max(1.0, float(bh))
-            if aspect < 0.60 or aspect > 2.60:
+            if aspect < 0.65 or aspect > 1.80:
                 continue
+            extent = area / max(1.0, float(bw * bh))
+            if extent < 0.50 or extent > 0.89:
+                continue
+            circ = (4.0 * math.pi * area) / (perim * perim)
             (cx, cy), radius = cv2.minEnclosingCircle(cnt)
             if radius < self.min_radius:
                 continue
-            # 若绿球因下方蓝光呈半圆拱形，向下微调圆心以贴合整球
             if aspect > 1.35:
                 cy = y + radius * 0.92
-            score = area
+            if cy < roi_top_y:
+                continue
+            fill = area / (math.pi * radius * radius)
+            if circ < 0.40 or fill < 0.45:
+                continue
+            dist_m = self._ground_geom_check(cx, cy, radius, width, height)
+            if dist_m is None:
+                continue
+
+            cm = np.zeros((height, width), dtype=np.uint8)
+            cv2.drawContours(cm, [cnt], -1, 255, -1)
+            rm = np.zeros((height, width), dtype=np.uint8)
+            cv2.drawContours(rm, [cnt], -1, 255, 3)
+            outer = cv2.subtract(cv2.dilate(cm, self.k17), cv2.dilate(cm, self.k5))
+            if not self._verify_ball_optics(hsv, bgr, grad, cm, rm, outer, 'GREEN'):
+                continue
+
+            score = area * (0.5 * solidity + 0.5 * fill)
             if best is None or score > best['score']:
                 best = {
                     'color': 'GREEN',
@@ -163,25 +321,33 @@ class VisionMarkerNode(Node):
                     'cy': round(float(cy), 1),
                     'r': round(float(radius), 1),
                     'angle_deg': round(self._angle_from_cx(cx, width), 2),
+                    'dist_m': dist_m,
                     'area': int(area),
-                    'conf': round(min(1.0, area / max(1.0, math.pi * radius * radius * 0.5)), 3),
+                    'conf': round(min(1.0, area / max(1.0, math.pi * radius * radius * 0.55)), 3),
                     'score': score,
                 }
         return best
 
     def _detect_blue(
-        self, hsv: np.ndarray, width: int, height: int, green_ball: Optional[Dict[str, Any]]
+        self,
+        hsv: np.ndarray,
+        bgr: np.ndarray,
+        grad: np.ndarray,
+        width: int,
+        height: int,
+        green_ball: Optional[Dict[str, Any]],
     ) -> Optional[Dict[str, Any]]:
-        """蓝球检测：使用距离变换找最大内切圆核心，自动断开桌面蓝光反光粘连。"""
+        """蓝球检测：距离变换切分球体核心 + 四角防矩形 + 3D透视尺寸一致性 + 光学反倒影校验。"""
         mask = cv2.inRange(hsv, self.blue_l, self.blue_h)
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.k5)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.k5)
         dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
 
-        min_core_r = max(18.0, self.min_radius)
+        min_core_r = max(14.0, self.min_radius)
         core = (dist >= min_core_r).astype(np.uint8) * 255
         cnts, _ = cv2.findContours(core, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        roi_top_y = height * self.roi_top_ratio
         best: Optional[Dict[str, Any]] = None
         for cnt in cnts:
             cmask = np.zeros_like(core)
@@ -189,13 +355,37 @@ class VisionMarkerNode(Node):
             _, max_r, _, max_loc = cv2.minMaxLoc(dist, mask=cmask)
             cx, cy = float(max_loc[0]), float(max_loc[1])
             radius = float(max_r)
-            # 过滤紧贴画面边缘的反光块
-            if cx < 15 or cx > (width - 15) or cy < 15 or cy > (height - 15):
+            if cx < 5 or cx > (width - 5) or cy < max(8.0, roi_top_y) or cy > (height - 8):
                 continue
-            # 过滤绿球下半截被蓝灯照出的蓝光区
             if green_ball is not None:
                 if math.hypot(cx - green_ball['cx'], cy - green_ball['cy']) < (green_ball['r'] + radius) * 0.95:
                     continue
+
+            # 剔除方形蓝色色块：圆的外接正方形四个角点必在球外（若 >=3 个角在掩膜内则属矩形/大面片）
+            corner_hits = 0
+            off = radius * 0.92
+            for dx, dy in ((-off, -off), (off, -off), (-off, off), (off, off)):
+                px, py = int(round(cx + dx)), int(round(cy + dy))
+                if 0 <= px < width and 0 <= py < height and mask[py, px] > 0:
+                    corner_hits += 1
+            if corner_hits >= 3:
+                continue
+
+            dist_m = self._ground_geom_check(cx, cy, radius, width, height)
+            if dist_m is None:
+                continue
+
+            icx, icy, ir = int(round(cx)), int(round(cy)), max(3, int(round(radius)))
+            inner = np.zeros((height, width), dtype=np.uint8)
+            cv2.circle(inner, (icx, icy), max(3, int(round(radius * 0.88))), 255, -1)
+            rim = np.zeros((height, width), dtype=np.uint8)
+            cv2.circle(rim, (icx, icy), ir, 255, 3)
+            outer = np.zeros((height, width), dtype=np.uint8)
+            cv2.circle(outer, (icx, icy), int(round(radius * 1.42)), 255, -1)
+            cv2.circle(outer, (icx, icy), int(round(radius * 1.12)), 0, -1)
+            if not self._verify_ball_optics(hsv, bgr, grad, inner, rim, outer, 'BLUE'):
+                continue
+
             score = radius
             if best is None or score > best['score']:
                 best = {
@@ -204,16 +394,19 @@ class VisionMarkerNode(Node):
                     'cy': round(cy, 1),
                     'r': round(radius, 1),
                     'angle_deg': round(self._angle_from_cx(cx, width), 2),
+                    'dist_m': dist_m,
                     'area': int(math.pi * radius * radius),
                     'conf': round(min(1.0, radius / 45.0), 3),
                     'score': score,
                 }
         return best
 
-    def _detect_balls(self, hsv: np.ndarray, width: int, height: int) -> List[Dict[str, Any]]:
-        best_red = self._detect_red(hsv, width)
-        best_green = self._detect_green(hsv, width)
-        best_blue = self._detect_blue(hsv, width, height, best_green)
+    def _detect_balls(
+        self, hsv: np.ndarray, bgr: np.ndarray, grad: np.ndarray, width: int, height: int
+    ) -> List[Dict[str, Any]]:
+        best_red = self._detect_red(hsv, bgr, grad, width, height)
+        best_green = self._detect_green(hsv, bgr, grad, width, height)
+        best_blue = self._detect_blue(hsv, bgr, grad, width, height, best_green)
 
         detected: List[Dict[str, Any]] = []
         for color, item in (('RED', best_red), ('GREEN', best_green), ('BLUE', best_blue)):
@@ -245,8 +438,12 @@ class VisionMarkerNode(Node):
 
         blurred = cv2.GaussianBlur(frame, (5, 5), 0)
         hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+        gray = cv2.cvtColor(blurred, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        grad = cv2.magnitude(gx, gy)
         h, w = frame.shape[:2]
-        balls = self._detect_balls(hsv, w, h)
+        balls = self._detect_balls(hsv, blurred, grad, w, h)
 
         order_str = ' -> '.join(b['color'] for b in balls) if balls else MARKER_NONE
         primary = max(balls, key=lambda b: b['area']) if balls else None
@@ -258,6 +455,7 @@ class VisionMarkerNode(Node):
                 'cy': b['cy'],
                 'r': b['r'],
                 'angle_deg': b['angle_deg'],
+                'dist_m': b['dist_m'],
                 'area': b['area'],
                 'conf': b['conf'],
             }
@@ -268,8 +466,10 @@ class VisionMarkerNode(Node):
         out.data = dumps_json({
             'detected': bool(balls),
             'marker_type': order_str,
+            'primary_color': primary['color'] if primary else MARKER_NONE,
             'balls': pub_balls,
             'angle_deg': primary['angle_deg'] if primary else 0.0,
+            'dist_m': primary['dist_m'] if primary else 9.99,
             'area': primary['area'] if primary else 0,
             'conf': primary['conf'] if primary else 0.0,
             'fps': round(self._fps, 1),
@@ -284,13 +484,13 @@ class VisionMarkerNode(Node):
                 cx, cy, r = int(b['cx']), int(b['cy']), int(b['r'])
                 cv2.circle(vis, (cx, cy), r, bgr, 3)
                 cv2.circle(vis, (cx, cy), 4, (255, 255, 255), -1)
-                label = f"{b['color']} {b['angle_deg']:+.1f}deg"
+                label = f"{b['color']} {b['dist_m']:.2f}m {b['angle_deg']:+.0f}deg"
                 cv2.putText(
                     vis,
                     label,
                     (max(4, cx - r), max(22, cy - r - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
+                    0.55,
                     bgr,
                     2,
                 )

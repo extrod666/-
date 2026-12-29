@@ -1,12 +1,15 @@
-"""板块 C：二维激光雷达障碍识别与“激光 + 视觉”校核节点（perception_fusion_node）。
+"""板块 C：二维激光雷达障碍识别与“激光 + 视觉”高度差交叉校核节点（perception_fusion_node）。
 
 职责（轻量校核，不涉及视觉 SLAM）：
-1. 常规障碍物识别完全由二维激光雷达（lidar_node / /scan_raw）负责；
-   超声波已独立作为近距防撞急停保险（由 mission_fsm_node 直接监听 /ultrasonic/state）。
-2. 三态校核逻辑：
-   - 视觉识别到消杀/终点色块 + 激光雷达同方位扇区存在近距物体 -> DISINFECT_TARGET / FINISH_TARGET（verified=True）。
-   - 激光雷达前向扇区发现近距物体，且视觉未识别为立牌 -> OBSTACLE（静态障碍物）。
-   - 视觉看到色块，但雷达同扇区无近距物体 -> 判定为远景杂色误报，输出 NONE。
+1. 立体静态障碍物由二维激光雷达（/scan_raw & /lidar/state）负责扫描测距，并计算左/右前侧及侧翼净空，
+   为麦轮闭环避让提供实时距离反馈。
+2. 地面低矮红/绿/蓝消杀小球高度低于激光雷达扫描面，采用“视觉识别测距 + 激光雷达同方位反向互斥校核”：
+   - 若前向激光雷达探测到近距立体障碍（<= obs_stop_dist）：安全优先，直接输出 OBSTACLE；
+   - 若视觉识别到地面红/蓝消杀球（单目距 <= marker_max_dist）且同方位激光雷达无近距高障碍（> marker_lidar_clear_dist）：
+     高度差校核通过，确认为地面待消杀目标 DISINFECT_TARGET（绿球对应 FINISH_TARGET）；
+   - 若视觉看到色块但激光雷达同方位存在近距高物体（<= marker_lidar_clear_dist）：
+     校核判定为高大彩色障碍物，拒绝误消杀并按 OBSTACLE 避让；
+   - 若仅雷达前向扇区发现近距物体（<= obs_slow_dist）：输出 OBSTACLE。
 
 坐标系约定：
 - 内部与输出统一为“左负右正”（与视觉水平方位角 angle_deg 一致）。
@@ -15,7 +18,7 @@
 
 import math
 import time
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import rclpy
 from rclpy.node import Node
@@ -61,10 +64,13 @@ class PerceptionFusionNode(Node):
         self.declare_parameter('front_half_angle_deg', 25.0)
         self.declare_parameter('side_sector_min_deg', 25.0)
         self.declare_parameter('side_sector_max_deg', 75.0)
-        self.declare_parameter('match_half_angle_deg', 10.0)
+        self.declare_parameter('match_half_angle_deg', 12.0)
         self.declare_parameter('obs_slow_dist_m', 0.55)
         self.declare_parameter('obs_stop_dist_m', 0.30)
-        self.declare_parameter('marker_max_dist_m', 1.00)
+        self.declare_parameter('marker_max_dist_m', 0.42)
+        self.declare_parameter('marker_lidar_clear_dist_m', 0.50)
+        self.declare_parameter('disinfect_ball_colors', ['RED', 'BLUE'])
+        self.declare_parameter('finish_ball_colors', ['GREEN'])
         self.declare_parameter('vision_timeout_sec', 0.6)
         self.declare_parameter('scan_timeout_sec', 1.0)
         self.declare_parameter('publish_rate_hz', 15.0)
@@ -79,6 +85,9 @@ class PerceptionFusionNode(Node):
         self.obs_slow_dist = float(self.get_parameter('obs_slow_dist_m').value)
         self.obs_stop_dist = float(self.get_parameter('obs_stop_dist_m').value)
         self.marker_max_dist = float(self.get_parameter('marker_max_dist_m').value)
+        self.marker_lidar_clear_dist = float(self.get_parameter('marker_lidar_clear_dist_m').value)
+        self.disinfect_colors = {str(c).upper() for c in self.get_parameter('disinfect_ball_colors').value}
+        self.finish_colors = {str(c).upper() for c in self.get_parameter('finish_ball_colors').value}
         self.vision_timeout = float(self.get_parameter('vision_timeout_sec').value)
         self.scan_timeout = float(self.get_parameter('scan_timeout_sec').value)
 
@@ -145,6 +154,27 @@ class PerceptionFusionNode(Node):
                     min_ang = ang
         return min_d, min_ang
 
+    def _select_ball_candidate(self, balls: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """从视觉识别球列表中选出优先级最高、距离最近的合法目标球（消杀球优先于终点球）。"""
+        disinfect_cands: List[Dict[str, Any]] = []
+        finish_cands: List[Dict[str, Any]] = []
+        for b in balls:
+            if not isinstance(b, dict):
+                continue
+            color = str(b.get('color', '')).upper()
+            b_dist = float(b.get('dist_m', 9.99))
+            if b_dist <= 0.02 or b_dist > self.marker_max_dist:
+                continue
+            if color in self.disinfect_colors:
+                disinfect_cands.append(b)
+            elif color in self.finish_colors:
+                finish_cands.append(b)
+        if disinfect_cands:
+            return min(disinfect_cands, key=lambda x: float(x.get('dist_m', 9.99)))
+        if finish_cands:
+            return min(finish_cands, key=lambda x: float(x.get('dist_m', 9.99)))
+        return None
+
     def _on_timer(self) -> None:
         now = time.time()
         lidar_state_fresh = bool(self._last_lidar) and (now - self._last_lidar_ts) <= self.scan_timeout
@@ -157,6 +187,9 @@ class PerceptionFusionNode(Node):
         v_detected = bool(vision_fresh and self._last_vision.get('detected', False))
         v_type = str(self._last_vision.get('marker_type', MARKER_NONE)) if v_detected else MARKER_NONE
         v_angle = float(self._last_vision.get('angle_deg', 0.0)) if v_detected else 0.0
+        v_balls = self._last_vision.get('balls', []) if v_detected else []
+        if not isinstance(v_balls, list):
+            v_balls = []
 
         if lidar_state_fresh:
             front_d = float(self._last_lidar.get('front_min_dist_m', 9.99))
@@ -175,28 +208,79 @@ class PerceptionFusionNode(Node):
             front_d, front_ang = float('inf'), 0.0
             left_d, right_d = float('inf'), float('inf')
 
+        # 计算车体左右侧翼净空（±45°~±115°），用于麦轮越障阶段实时检测障碍物是否被甩到身后
+        if scan is not None:
+            flank_left_d, _ = self._sector_min_dist(scan, -80.0, 35.0)
+            flank_right_d, _ = self._sector_min_dist(scan, +80.0, 35.0)
+        else:
+            flank_left_d, flank_right_d = left_d, right_d
+
         event_type = EVENT_NONE
         dist_m = front_d if math.isfinite(front_d) else 9.99
         angle_deg = front_ang if math.isfinite(front_d) else 0.0
         verified = False
+        target_color = ''
+        sector_lidar_d = 9.99
+        cross_check_note = 'CLEAR'
 
-        # 1) 优先做视觉 + 激光雷达同扇区测距校核（避免把消杀牌误判成普通障碍）
-        if v_detected and v_type in (MARKER_DISINFECT, MARKER_FINISH) and scan is not None:
-            m_dist, m_ang = self._sector_min_dist(scan, v_angle, self.match_half_deg)
-            if m_dist <= self.marker_max_dist:
-                event_type = (
-                    EVENT_DISINFECT_TARGET if v_type == MARKER_DISINFECT else EVENT_FINISH_TARGET
+        # 1) 安全最高优先：前向激光雷达 <= 停车距离，必然按立体静态障碍物处理（绝不误冲撞）
+        if front_d <= self.obs_stop_dist:
+            event_type = EVENT_OBSTACLE
+            dist_m = front_d
+            angle_deg = front_ang
+            verified = True
+            cross_check_note = 'LIDAR_CLOSE_OBSTACLE'
+
+        # 2) 地面低矮红/绿/蓝小球“视觉测距 + 激光高度差反向校核”
+        if event_type == EVENT_NONE and v_detected:
+            cand = self._select_ball_candidate(v_balls)
+            if cand is not None:
+                c_color = str(cand.get('color', '')).upper()
+                c_ang = float(cand.get('angle_deg', 0.0))
+                c_dist = float(cand.get('dist_m', 9.99))
+                if scan is not None:
+                    sec_d, _ = self._sector_min_dist(scan, c_ang, self.match_half_deg)
+                    sector_lidar_d = sec_d if math.isfinite(sec_d) else 9.99
+                else:
+                    sector_lidar_d = front_d if math.isfinite(front_d) else 9.99
+
+                # 高度差交叉校核：地面小球低于雷达扫描面，若同方位雷达无近距高障碍（> marker_lidar_clear_dist）则确认是低矮小球；
+                # 若同方位雷达扫到近距高物体（<= marker_lidar_clear_dist 且不比球远），则判定为高大彩色障碍物拒绝误消杀！
+                is_tall_box_in_sector = (
+                    sector_lidar_d <= self.marker_lidar_clear_dist
+                    and sector_lidar_d <= (c_dist + 0.15)
                 )
-                dist_m = m_dist
-                angle_deg = m_ang
-                verified = True
+                if not is_tall_box_in_sector:
+                    event_type = (
+                        EVENT_DISINFECT_TARGET if c_color in self.disinfect_colors else EVENT_FINISH_TARGET
+                    )
+                    dist_m = c_dist
+                    angle_deg = c_ang
+                    verified = True
+                    target_color = c_color
+                    cross_check_note = f'FLOOR_BALL_{c_color}_VERIFIED'
+                else:
+                    cross_check_note = f'REJECT_{c_color}_TALL_OBSTACLE'
+            elif v_type in (MARKER_DISINFECT, MARKER_FINISH) and scan is not None:
+                # 兼容旧版立式标牌协议
+                m_dist, m_ang = self._sector_min_dist(scan, v_angle, self.match_half_deg)
+                if m_dist <= self.marker_max_dist:
+                    event_type = (
+                        EVENT_DISINFECT_TARGET if v_type == MARKER_DISINFECT else EVENT_FINISH_TARGET
+                    )
+                    dist_m = m_dist
+                    angle_deg = m_ang
+                    verified = True
+                    cross_check_note = 'LEGACY_SIGN_VERIFIED'
 
-        # 2) 未匹配到立牌时，由激光雷达前向扇区判定普通障碍物
+        # 3) 未确认消杀目标时，前向激光雷达 <= 减速距离判定为普通静态障碍物
         if event_type == EVENT_NONE and front_d <= self.obs_slow_dist:
             event_type = EVENT_OBSTACLE
             dist_m = front_d
             angle_deg = front_ang
             verified = True
+            if cross_check_note == 'CLEAR':
+                cross_check_note = 'LIDAR_OBSTACLE'
 
         msg = String()
         msg.data = dumps_json({
@@ -204,9 +288,14 @@ class PerceptionFusionNode(Node):
             'dist_m': round(dist_m, 3),
             'angle_deg': round(angle_deg, 2),
             'verified': verified,
+            'target_color': target_color,
+            'lidar_sector_dist_m': round(sector_lidar_d, 3),
+            'cross_check_note': cross_check_note,
             'front_min_dist_m': round(front_d, 3) if math.isfinite(front_d) else 9.99,
             'left_min_dist_m': round(left_d, 3) if math.isfinite(left_d) else 9.99,
             'right_min_dist_m': round(right_d, 3) if math.isfinite(right_d) else 9.99,
+            'flank_left_min_dist_m': round(flank_left_d, 3) if math.isfinite(flank_left_d) else 9.99,
+            'flank_right_min_dist_m': round(flank_right_d, 3) if math.isfinite(flank_right_d) else 9.99,
             'vision_fresh': vision_fresh,
             'ts': round(now, 3),
         })
