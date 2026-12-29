@@ -14,18 +14,22 @@
 """
 
 import collections
+import csv
 import json
+import os
 import subprocess
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Deque, Dict, Optional
+from typing import Any, Deque, Dict, Optional, Tuple
 
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
-from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, Imu
+from std_msgs.msg import String, UInt8
 
 from disinfect_car.topics import (
     CMD_ESTOP,
@@ -39,6 +43,7 @@ from disinfect_car.topics import (
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
     TOPIC_GIMBAL_CMD,
+    TOPIC_IR_HARDWARE,
     TOPIC_IR_LINE_STATE,
     TOPIC_LIDAR_STATE,
     TOPIC_MANUAL_CMD,
@@ -69,6 +74,17 @@ VALID_FSM_CMDS = {
     CMD_START, CMD_ESTOP, CMD_ESTOP_CLEAR, 'CANCEL_ESTOP',
     CMD_RESET, CMD_MANUAL_ON, CMD_MANUAL_OFF,
 }
+
+LOG_CSV_FIELDS = [
+    'elapsed_sec', 'wall_ts', 'state', 'led', 'fault_reason',
+    'cmd_vx', 'cmd_vy', 'cmd_wz', 'imu_gz',
+    'pose_x', 'pose_y', 'pose_yaw_deg',
+    'raw_ir_mask', 'ir_raw_seq', 'ir_hw_age_ms',
+    'ir_bits', 'ir_err', 'ir_is_cross', 'ir_is_lost',
+    'ir_last_valid_bits', 'ir_last_valid_err',
+    'lidar_front_m', 'ultra_m', 'fusion_event',
+    'vis_detected', 'vis_err_m', 'vis_hdg_deg', 'vis_curve',
+]
 
 
 class _StreamTracker:
@@ -226,6 +242,11 @@ INDEX_HTML = """<!DOCTYPE html>
         <button class="b-estop" onclick="sendCmd('ESTOP')">急停 (ESTOP)</button>
         <button class="b-start" onclick="sendCmd('ESTOP_CLEAR')">✅ 解除急停</button>
       </div>
+      <div class="btns" style="align-items:center; padding:8px 10px; background:#0b1220; border:1px solid #334155; border-radius:8px;">
+        <button id="logToggleBtn" class="b-manual" onclick="toggleTrackLog()">🔴 开始记录赛道日志</button>
+        <button id="logDownloadBtn" class="b-reset" onclick="downloadTrackLog()" disabled>📥 下载最新日志 (CSV)</button>
+        <span id="logStatusText" style="font-size:12px; color:#94a3b8;">日志: 未记录（20Hz 同步采样红外/PID/IMU/位姿）</span>
+      </div>
       <div id="navHint" class="hint" style="margin:0 0 8px; color:#c4b5fd;">
         A* 导航：请先点击地图上方“标记目标点”，再在地图上单击目标位置。
       </div>
@@ -347,6 +368,43 @@ async function sendCmd(cmd) {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({cmd})
   }).catch(()=>{});
+}
+
+let trackLogActive = false;
+function updateLogUi(lg) {
+  if (!lg) return;
+  trackLogActive = Boolean(lg.active);
+  const tBtn = document.getElementById('logToggleBtn');
+  const dBtn = document.getElementById('logDownloadBtn');
+  const sTxt = document.getElementById('logStatusText');
+  if (!tBtn || !dBtn || !sTxt) return;
+  if (trackLogActive) {
+    tBtn.textContent = '⏹ 停止记录日志';
+    tBtn.className = 'b-estop';
+    sTxt.style.color = '#fca5a5';
+    sTxt.textContent = `● 录制中 ${Number(lg.duration_sec || 0).toFixed(1)}s (${lg.rows || 0} 行) | ${lg.filename || ''}`;
+  } else {
+    tBtn.textContent = '🔴 开始记录赛道日志';
+    tBtn.className = 'b-manual';
+    sTxt.style.color = lg.has_file ? '#86efac' : '#94a3b8';
+    sTxt.textContent = lg.has_file
+      ? `已保存 ${lg.filename} (${lg.rows || 0} 行, ${Number(lg.duration_sec || 0).toFixed(1)}s)`
+      : '日志: 未记录（20Hz 同步采样红外/PID/IMU/位姿）';
+  }
+  dBtn.disabled = !lg.has_file;
+}
+
+async function toggleTrackLog() {
+  const url = trackLogActive ? '/api/log/stop' : '/api/log/start';
+  try {
+    const res = await fetch(url, {method: 'POST'});
+    const data = await res.json();
+    if (data && data.log) updateLogUi(data.log);
+  } catch (e) {}
+}
+
+function downloadTrackLog() {
+  window.location.href = '/api/log/download?t=' + Date.now();
 }
 
 function sendTeleop(active, vx, vy, wz) {
@@ -820,6 +878,7 @@ async function pollStatus() {
     const res = await fetch('/api/status');
     const st = await res.json();
     setBadge('connBadge', 'ONLINE');
+    if (st.log) updateLogUi(st.log);
     const m = st.modules;
     setBadge('fsmHealth', m.fsm.health, m.fsm.hz);
     setBadge('irHealth', m.ir.health, m.ir.hz);
@@ -925,6 +984,7 @@ class HostControlNode(Node):
         self.declare_parameter('max_linear_y', 0.30)
         self.declare_parameter('max_angular_z', 1.50)
         self.declare_parameter('stale_timeout_sec', 1.0)
+        self.declare_parameter('track_log_dir', 'docs/data')
 
         self.listen_host = str(self.get_parameter('listen_host').value)
         self.listen_port = int(self.get_parameter('listen_port').value)
@@ -932,8 +992,20 @@ class HostControlNode(Node):
         self.max_vy = float(self.get_parameter('max_linear_y').value)
         self.max_wz = float(self.get_parameter('max_angular_z').value)
         self.stale_timeout = float(self.get_parameter('stale_timeout_sec').value)
+        self.track_log_dir = str(self.get_parameter('track_log_dir').value)
 
         self._lock = threading.Lock()
+        self._log_lock = threading.RLock()
+        self._log_active = False
+        self._log_fp: Optional[Any] = None
+        self._log_writer: Optional[csv.DictWriter] = None
+        self._log_path: str = ''
+        self._log_filename: str = ''
+        self._log_start_mono: float = 0.0
+        self._log_duration_sec: float = 0.0
+        self._log_rows: int = 0
+        self._latest_imu_gz: float = 0.0
+        self._latest_raw_ir_mask: int = -1
         self._slam_restart_lock = threading.Lock()
         self._last_slam_restart_ts = 0.0
         self._trackers: Dict[str, _StreamTracker] = {
@@ -960,7 +1032,7 @@ class HostControlNode(Node):
         self.gimbal_cmd_pub = self.create_publisher(String, TOPIC_GIMBAL_CMD, 10)
 
         # 订阅全车状态
-        self.create_subscription(String, TOPIC_FSM_STATE, self._make_json_cb('fsm'), 10)
+        self.create_subscription(String, TOPIC_FSM_STATE, self._on_fsm_state, 10)
         self.create_subscription(String, TOPIC_IR_LINE_STATE, self._make_json_cb('ir'), 10)
         self.create_subscription(String, TOPIC_LIDAR_STATE, self._make_json_cb('lidar'), 10)
         self.create_subscription(String, TOPIC_ULTRASONIC_STATE, self._make_json_cb('ultrasonic'), 10)
@@ -969,6 +1041,8 @@ class HostControlNode(Node):
         self.create_subscription(String, TOPIC_FUSION_EVENT, self._make_json_cb('fusion'), 10)
         self.create_subscription(String, TOPIC_SEMANTIC_MAP, self._on_semantic_map, 5)
         self.create_subscription(Twist, TOPIC_CMD_VEL, self._on_cmd_vel, 10)
+        self.create_subscription(UInt8, TOPIC_IR_HARDWARE, self._on_raw_ir, qos_profile_sensor_data)
+        self.create_subscription(Imu, '/imu', self._on_imu, qos_profile_sensor_data)
         if self._bridge is not None:
             self.create_subscription(Image, TOPIC_VISION_DEBUG_IMG, self._on_debug_img, 2)
             self.create_subscription(Image, TOPIC_VISION_LANE_IMG, self._on_lane_debug_img, 2)
@@ -986,6 +1060,140 @@ class HostControlNode(Node):
                     self._trackers[key].update(data, time.time())
 
         return _cb
+
+    def _on_raw_ir(self, msg: UInt8) -> None:
+        self._latest_raw_ir_mask = int(msg.data) & 0x0F
+
+    def _on_imu(self, msg: Imu) -> None:
+        self._latest_imu_gz = float(msg.angular_velocity.z)
+
+    def _on_fsm_state(self, msg: String) -> None:
+        data = loads_json(msg.data)
+        if not data:
+            return
+        now = time.time()
+        with self._lock:
+            self._trackers['fsm'].update(data, now)
+            if not self._log_active:
+                return
+            ir_d = dict(self._trackers['ir'].data)
+            lid_d = dict(self._trackers['lidar'].data)
+            ult_d = dict(self._trackers['ultrasonic'].data)
+            vl_d = dict(self._trackers['vision_lane'].data)
+            pose_d = dict(self._latest_map.get('pose', {})) if self._latest_map else {}
+
+        with self._log_lock:
+            if not self._log_active or self._log_writer is None or self._log_fp is None:
+                return
+            elapsed = max(0.0, time.monotonic() - self._log_start_mono)
+            self._log_duration_sec = elapsed
+            row = {
+                'elapsed_sec': round(elapsed, 3),
+                'wall_ts': round(now, 3),
+                'state': data.get('state', ''),
+                'led': data.get('led', ''),
+                'fault_reason': data.get('fault_reason', ''),
+                'cmd_vx': data.get('linear_x', 0.0),
+                'cmd_vy': data.get('linear_y', 0.0),
+                'cmd_wz': data.get('angular_z', 0.0),
+                'imu_gz': round(self._latest_imu_gz, 4),
+                'pose_x': pose_d.get('x', ''),
+                'pose_y': pose_d.get('y', ''),
+                'pose_yaw_deg': pose_d.get('yaw_deg', ''),
+                'raw_ir_mask': self._latest_raw_ir_mask if self._latest_raw_ir_mask >= 0 else '',
+                'ir_raw_seq': ir_d.get('raw_seq', ''),
+                'ir_hw_age_ms': ir_d.get('hw_age_ms', ''),
+                'ir_bits': ir_d.get('bits', data.get('ir_bits', '')),
+                'ir_err': ir_d.get('err', data.get('err', '')),
+                'ir_is_cross': ir_d.get('is_cross', ''),
+                'ir_is_lost': ir_d.get('is_lost', ''),
+                'ir_last_valid_bits': ir_d.get('last_valid_bits', ''),
+                'ir_last_valid_err': ir_d.get('last_valid_err', ''),
+                'lidar_front_m': lid_d.get('front_min_dist_m', ''),
+                'ultra_m': ult_d.get('dist_m', ''),
+                'fusion_event': data.get('fusion_event', ''),
+                'vis_detected': vl_d.get('detected', ''),
+                'vis_err_m': vl_d.get('lookahead_err_m', ''),
+                'vis_hdg_deg': vl_d.get('heading_deg', ''),
+                'vis_curve': vl_d.get('curve_type', ''),
+            }
+            try:
+                self._log_writer.writerow(row)
+                self._log_rows += 1
+                if self._log_rows % 20 == 0:
+                    self._log_fp.flush()
+            except Exception as exc:  # noqa: BLE001
+                self.get_logger().error(f'写入赛道日志失败: {exc}')
+
+    def get_log_status(self) -> Dict[str, Any]:
+        with self._log_lock:
+            dur = (
+                max(0.0, time.monotonic() - self._log_start_mono)
+                if self._log_active
+                else self._log_duration_sec
+            )
+            has_file = bool(self._log_path and os.path.isfile(self._log_path))
+            return {
+                'active': self._log_active,
+                'filename': self._log_filename,
+                'rows': self._log_rows,
+                'duration_sec': round(dur, 1),
+                'has_file': has_file,
+            }
+
+    def start_track_log(self) -> Dict[str, Any]:
+        with self._log_lock:
+            if not self._log_active:
+                os.makedirs(self.track_log_dir, exist_ok=True)
+                fname = f"track_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+                fpath = os.path.join(self.track_log_dir, fname)
+                self._log_fp = open(fpath, 'w', newline='', encoding='utf-8')
+                self._log_writer = csv.DictWriter(self._log_fp, fieldnames=LOG_CSV_FIELDS)
+                self._log_writer.writeheader()
+                self._log_fp.flush()
+                self._log_path = fpath
+                self._log_filename = fname
+                self._log_start_mono = time.monotonic()
+                self._log_duration_sec = 0.0
+                self._log_rows = 0
+                self._log_active = True
+                self.get_logger().info(f'[上位机日志] 开始记录赛道日志: {fpath}')
+        return self.get_log_status()
+
+    def stop_track_log(self) -> Dict[str, Any]:
+        with self._log_lock:
+            if self._log_active:
+                self._log_duration_sec = max(0.0, time.monotonic() - self._log_start_mono)
+                self._log_active = False
+            if self._log_fp is not None:
+                try:
+                    self._log_fp.flush()
+                    self._log_fp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._log_fp = None
+                self._log_writer = None
+            self.get_logger().info(
+                f'[上位机日志] 已停止记录: {self._log_filename} ({self._log_rows} 行, {self._log_duration_sec:.1f}s)'
+            )
+        return self.get_log_status()
+
+    def read_latest_log_bytes(self) -> Tuple[Optional[str], Optional[bytes]]:
+        with self._log_lock:
+            if self._log_fp is not None:
+                try:
+                    self._log_fp.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+            fpath = self._log_path
+            fname = self._log_filename
+        if not fpath or not os.path.isfile(fpath):
+            return None, None
+        try:
+            with open(fpath, 'rb') as fp:
+                return fname, fp.read()
+        except OSError:
+            return None, None
 
     def _on_semantic_map(self, msg: String) -> None:
         data = loads_json(msg.data)
@@ -1046,7 +1254,7 @@ class HostControlNode(Node):
             modules = {
                 k: t.snapshot(now, self.stale_timeout) for k, t in self._trackers.items()
             }
-        return {'ts': round(now, 3), 'modules': modules}
+        return {'ts': round(now, 3), 'modules': modules, 'log': self.get_log_status()}
 
     def get_latest_map(self) -> Dict[str, Any]:
         with self._lock:
@@ -1221,6 +1429,18 @@ class HostControlNode(Node):
                     self._send_json(200, node_ref.get_status_snapshot())
                 elif path == '/api/map':
                     self._send_json(200, node_ref.get_latest_map())
+                elif path == '/api/log/download':
+                    fname, raw = node_ref.read_latest_log_bytes()
+                    if raw is None or not fname:
+                        self._send_json(404, {'ok': False, 'error': '尚无可下载日志，请先开始记录'})
+                    else:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/csv; charset=utf-8')
+                        self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('Content-Length', str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
                 elif path == '/api/frame.jpg':
                     jpg = node_ref.get_latest_jpeg()
                     if jpg is None:
@@ -1273,6 +1493,10 @@ class HostControlNode(Node):
                         self._send_json(200, {'ok': True})
                     else:
                         self._send_json(400, {'ok': False, 'error': 'invalid nav cmd'})
+                elif path == '/api/log/start':
+                    self._send_json(200, {'ok': True, 'log': node_ref.start_track_log()})
+                elif path == '/api/log/stop':
+                    self._send_json(200, {'ok': True, 'log': node_ref.stop_track_log()})
                 elif path == '/api/teleop':
                     payload = node_ref.send_teleop(
                         active=bool(body.get('active', True)),
@@ -1290,6 +1514,10 @@ class HostControlNode(Node):
         return server
 
     def destroy_node(self) -> None:
+        try:
+            self.stop_track_log()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._httpd.shutdown()
             self._httpd.server_close()

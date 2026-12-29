@@ -31,14 +31,16 @@ except ImportError:
 # 4 位组合（约定 1=黑线, 0=白地）到归一化偏差的映射（左负右正）
 PATTERN_ERR_MAP: Dict[str, float] = {
     '0110': 0.0,
-    '0100': -0.30,
-    '1100': -0.65,
+    # 提高 0100/0010 单内侧微偏权重，跨过麦轮小角速度死区，第一时间拉回 L1/R1 双亮（0110）
+    '0100': -0.45,
+    '1100': -0.72,
     '1000': -1.00,
-    '0010': 0.30,
-    '0011': 0.65,
+    '0010': 0.45,
+    '0011': 0.72,
     '0001': 1.00,
-    '1110': -0.45,
-    '0111': 0.45,
+    # 1110 / 0111 为左/右 3 路同时压黑线，实测是 90° 直角弯或 T 弯核心特征，必须高权重降速转向
+    '1110': -0.90,
+    '0111': 0.90,
 }
 
 
@@ -54,8 +56,8 @@ class IrLineNode(Node):
         self.declare_parameter('reverse_bit_order', False)
         self.declare_parameter('gpio_pins', [17, 27, 22, 23])
         self.declare_parameter('publish_rate_hz', 30.0)
-        self.declare_parameter('cross_confirm_frames', 3)
-        self.declare_parameter('lost_confirm_frames', 4)
+        self.declare_parameter('cross_confirm_frames', 1)
+        self.declare_parameter('lost_confirm_frames', 1)
 
         self.reader_mode = str(self.get_parameter('reader_mode').value).lower()
         self.ir_topic = str(self.get_parameter('ir_topic').value)
@@ -68,12 +70,15 @@ class IrLineNode(Node):
         self._gpio: Optional[object] = None
         self._hw_bits: Optional[str] = None
         self._last_hw_ts = 0.0
+        self._hw_seq = 0
+        self._processed_seq = 0
         self._ir_sub = None
 
         self._init_hardware()
         self._cross_streak = 0
         self._lost_streak = 0
-        self._last_err = 0.0
+        self._last_valid_err = 0.0
+        self._last_valid_bits = '0110'
 
         self.pub = self.create_publisher(String, TOPIC_IR_LINE_STATE, 10)
         rate = max(1.0, float(self.get_parameter('publish_rate_hz').value))
@@ -123,6 +128,7 @@ class IrLineNode(Node):
         norm = ['1' if val == self.black_level else '0' for val in raw]
         self._hw_bits = ''.join(norm)
         self._last_hw_ts = time.time()
+        self._hw_seq += 1
 
     def _on_hw_ir(self, msg: object) -> None:
         """接收 MentorPi 底层 /ros_robot_controller/linefollow4ch 四路红外状态。"""
@@ -136,6 +142,7 @@ class IrLineNode(Node):
             norm = ['1' if val == self.black_level else '0' for val in raw]
             self._hw_bits = ''.join(norm)
             self._last_hw_ts = time.time()
+            self._hw_seq += 1
         except Exception as exc:  # noqa: BLE001
             self.get_logger().error(f'解析四路红外消息失败: {exc}')
 
@@ -149,48 +156,66 @@ class IrLineNode(Node):
         if self.reader_mode == 'gpio' and self._gpio is not None:
             raw = [self._gpio.input(pin) for pin in self.gpio_pins]
             norm = ['1' if val == self.black_level else '0' for val in raw]
+            self._last_hw_ts = time.time()
+            self._hw_seq += 1
             return ''.join(norm)
 
         # 仅显式指定 sim 的离线环境才能发布模拟红外数据。
         if self.reader_mode == 'sim':
+            self._last_hw_ts = time.time()
+            self._hw_seq += 1
             return '0110'
         return None
 
     def _on_timer(self) -> None:
+        now = time.time()
         bits = self._read_bits()
         if bits is None:
             # ros_topic 模式下尚未收到硬件消息时不发布虚假数据，交给主控看门狗监测
             return
 
-        if bits == '1111':
-            self._cross_streak += 1
-            self._lost_streak = 0
-        elif bits == '0000':
-            self._lost_streak += 1
-            self._cross_streak = 0
-        else:
-            self._cross_streak = 0
-            self._lost_streak = 0
+        # 仅在真正收到新硬件样本时更新防抖计数，避免 30Hz 定时器把同一帧 4Hz 旧数据重复计数
+        if self._hw_seq != self._processed_seq:
+            self._processed_seq = self._hw_seq
+            if bits == '1111':
+                self._cross_streak += 1
+                self._lost_streak = 0
+            elif bits == '0000':
+                self._lost_streak += 1
+                self._cross_streak = 0
+            else:
+                self._cross_streak = 0
+                self._lost_streak = 0
+                if bits in PATTERN_ERR_MAP:
+                    self._last_valid_err = PATTERN_ERR_MAP[bits]
+                    self._last_valid_bits = bits
 
-        is_cross = self._cross_streak >= self.cross_confirm
-        is_lost = self._lost_streak >= self.lost_confirm
+        is_cross = self._cross_streak >= max(1, self.cross_confirm)
+        is_lost = self._lost_streak >= max(1, self.lost_confirm)
 
         if bits in PATTERN_ERR_MAP:
             err = PATTERN_ERR_MAP[bits]
-            self._last_err = err
-        elif is_cross:
+        elif bits == '1111' or is_cross:
+            err = 0.0
+        elif bits == '0000':
             err = 0.0
         else:
-            err = self._last_err
+            # 极少数非连续位型（如 1001 / 1010 / 0101）：保留最近有效偏差避免跳变
+            err = self._last_valid_err
 
+        hw_age_ms = round(max(0.0, (now - self._last_hw_ts) * 1000.0), 1)
         msg = String()
         msg.data = dumps_json({
             'bits': bits,
             'err': round(err, 3),
             'is_cross': is_cross,
             'is_lost': is_lost,
+            'raw_seq': self._hw_seq,
+            'hw_age_ms': hw_age_ms,
+            'last_valid_bits': self._last_valid_bits,
+            'last_valid_err': round(self._last_valid_err, 3),
             'mode': self.reader_mode,
-            'ts': round(time.time(), 3),
+            'ts': round(now, 3),
         })
         self.pub.publish(msg)
 

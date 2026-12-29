@@ -17,9 +17,9 @@ ir_line_node:
     gpio_pins: [17, 27, 22, 23]
     # 采样发布频率 (Hz)
     publish_rate_hz: 30.0
-    # 防抖连续帧数（路口与丢线判定）
-    cross_confirm_frames: 3
-    lost_confirm_frames: 4
+    # 防抖连续新硬件样本数（底层 STM32 红外约 4Hz，1 帧即 250ms，避免旧帧重复计数）
+    cross_confirm_frames: 1
+    lost_confirm_frames: 1
 
 vision_marker_node:
   ros__parameters:
@@ -122,25 +122,58 @@ perception_fusion_node:
 
 mission_fsm_node:
   ros__parameters:
-    # 正常循迹与遇障减速线速度 (m/s)
-    cruise_speed: 0.15
-    slow_speed: 0.07
-    cross_speed: 0.14
-    # 4 路红外辅助 PID 参数（柔和阻尼，适配实车 ~2x 实际转向增益）
-    kp: 0.48
+    # 循迹感知开关：false = 严格纯 4 路红外循迹（视觉与 SLAM 仅做监控/建图/识别，不参与巡线决策）
+    use_vision_lane_in_follow: false
+    # 分段调速线速度 (m/s)：直行巡航 / 回中过渡 / 微偏 / 中弯 / 急弯直角 / 遇障慢行 / 路口直行
+    cruise_speed: 0.18
+    center_transition_speed: 0.10
+    mild_turn_speed: 0.11
+    medium_turn_speed: 0.090
+    sharp_turn_speed: 0.072
+    slow_speed: 0.09
+    cross_speed: 0.15
+    # 连续稳在 L1/R1 双亮（0110）满至少 2 个新红外帧且达该时长后才恢复满巡航速度（防单帧斜穿中线误提速）
+    center_stable_sec: 0.25
+    center_stable_frames: 2
+    # 纯 4 路红外不对称阻尼 PID 参数：外偏快拉回 0110，回中限时强阻尼锁正防画龙
+    kp: 0.34
     ki: 0.0
-    kd: 0.08
-    # 视觉为主循迹参数（85% 视觉 + 15% 红外对齐 + 角速度斜率限幅防甩头漂移）
+    kd: 0.06
+    kd_return: 0.20
+    return_brake_sec: 0.14
+    # 正常跟线独立角速度上限（防内轮卡死放大角速度过冲，与原地回寻破静摩擦脉冲解耦）
+    follow_max_angular_z: 0.26
+    # 预留视觉辅助巡线参数（仅 use_vision_lane_in_follow=true 时生效，保留不删除）
     vis_kp_lat: 1.35
     vis_kp_hdg: 0.42
     vis_ir_weight: 0.15
-    wz_slew_rate: 1.8
-    max_angular_z: 0.65
-    # 路口直行保持时间 (s)
-    cross_pass_sec: 0.55
-    # 丢线短时回正持续时间 (s)，超时触发 P1 红灯停机
-    lost_recover_sec: 1.5
-    lost_recover_angular_z: 0.45
+    # 不对称转向斜率：偏出 0110 时快起手跨过死区，回正/过中线立即快释防惯性过冲
+    wz_slew_rate: 2.6
+    wz_release_rate: 10.0
+    # 底层总角速度安全上限（覆盖原地回寻破静摩擦脉冲）
+    max_angular_z: 0.80
+    # 路口直行保持时间 (s)（按 0.15m/s 保持约 5.2cm 穿行距离）
+    cross_pass_sec: 0.35
+    # 细胶带落入 L1/R1 中缝短时直行桥接（仅平稳居中直行且无近期出边时触发）
+    center_gap_bridge_sec: 0.25
+    edge_memory_sec: 0.55
+    # 参考 K210 揉库丢线状态机改造的麦轮 4Hz 红外步进回寻参数：
+    # 刹停卸惯性 -> 破静摩擦脉冲转 -> 停轮采帧（对齐 250ms 红外周期）-> 周期微退回拉 -> 反向兜底 -> 重锁刹稳
+    lost_recover_sec: 5.5
+    lost_brake_sec: 0.12
+    lost_pulse_sec: 0.30
+    lost_pause_sec: 0.22
+    lost_recover_angular_z: 0.72
+    lost_primary_cycles: 5
+    lost_pullback_every_cycles: 3
+    lost_pullback_sec: 0.28
+    lost_pullback_vx: -0.065
+    lost_pullback_wz: 0.35
+    # 丢线重锁（RELOCK）确认参数：重新踩到黑线后先刹停卸惯性并确认 1 帧新红外，再柔和着陆
+    relock_brake_min_sec: 0.18
+    relock_brake_max_sec: 0.32
+    relock_soft_landing_sec: 0.25
+    relock_soft_speed: 0.072
     # 传感器看门狗：运行态下红外或融合数据超时则自动安全停机
     enable_watchdog: true
     sensor_timeout_sec: 1.0

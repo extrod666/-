@@ -77,20 +77,45 @@ class MissionFsmNode(Node):
     def __init__(self) -> None:
         super().__init__('mission_fsm_node')
 
-        self.declare_parameter('cruise_speed', 0.15)
-        self.declare_parameter('slow_speed', 0.07)
-        self.declare_parameter('cross_speed', 0.14)
-        self.declare_parameter('kp', 0.48)
+        self.declare_parameter('use_vision_lane_in_follow', False)
+        self.declare_parameter('cruise_speed', 0.18)
+        self.declare_parameter('center_transition_speed', 0.10)
+        self.declare_parameter('mild_turn_speed', 0.11)
+        self.declare_parameter('medium_turn_speed', 0.090)
+        self.declare_parameter('sharp_turn_speed', 0.072)
+        self.declare_parameter('slow_speed', 0.09)
+        self.declare_parameter('cross_speed', 0.15)
+        self.declare_parameter('center_stable_sec', 0.25)
+        self.declare_parameter('center_stable_frames', 2)
+        self.declare_parameter('kp', 0.34)
         self.declare_parameter('ki', 0.0)
-        self.declare_parameter('kd', 0.08)
+        self.declare_parameter('kd', 0.06)
+        self.declare_parameter('kd_return', 0.20)
+        self.declare_parameter('return_brake_sec', 0.14)
+        self.declare_parameter('follow_max_angular_z', 0.26)
         self.declare_parameter('vis_kp_lat', 1.35)
         self.declare_parameter('vis_kp_hdg', 0.42)
         self.declare_parameter('vis_ir_weight', 0.15)
-        self.declare_parameter('wz_slew_rate', 1.8)
-        self.declare_parameter('max_angular_z', 0.65)
-        self.declare_parameter('cross_pass_sec', 0.55)
-        self.declare_parameter('lost_recover_sec', 1.5)
-        self.declare_parameter('lost_recover_angular_z', 0.45)
+        self.declare_parameter('wz_slew_rate', 2.6)
+        self.declare_parameter('wz_release_rate', 10.0)
+        self.declare_parameter('max_angular_z', 0.80)
+        self.declare_parameter('cross_pass_sec', 0.35)
+        self.declare_parameter('center_gap_bridge_sec', 0.25)
+        self.declare_parameter('edge_memory_sec', 0.55)
+        self.declare_parameter('lost_recover_sec', 5.5)
+        self.declare_parameter('lost_brake_sec', 0.12)
+        self.declare_parameter('lost_pulse_sec', 0.30)
+        self.declare_parameter('lost_pause_sec', 0.22)
+        self.declare_parameter('lost_recover_angular_z', 0.72)
+        self.declare_parameter('lost_primary_cycles', 5)
+        self.declare_parameter('lost_pullback_every_cycles', 3)
+        self.declare_parameter('lost_pullback_sec', 0.28)
+        self.declare_parameter('lost_pullback_vx', -0.065)
+        self.declare_parameter('lost_pullback_wz', 0.35)
+        self.declare_parameter('relock_brake_min_sec', 0.18)
+        self.declare_parameter('relock_brake_max_sec', 0.32)
+        self.declare_parameter('relock_soft_landing_sec', 0.25)
+        self.declare_parameter('relock_soft_speed', 0.072)
         self.declare_parameter('enable_watchdog', True)
         self.declare_parameter('sensor_timeout_sec', 1.0)
         self.declare_parameter('marker_stop_dist_m', 0.45)
@@ -113,20 +138,45 @@ class MissionFsmNode(Node):
         self.declare_parameter('auto_start', False)
         self.declare_parameter('rgb_indices', [0, 1])
 
+        self.use_vision_lane = bool(self.get_parameter('use_vision_lane_in_follow').value)
         self.cruise_speed = float(self.get_parameter('cruise_speed').value)
+        self.center_transition_speed = float(self.get_parameter('center_transition_speed').value)
+        self.mild_turn_speed = float(self.get_parameter('mild_turn_speed').value)
+        self.medium_turn_speed = float(self.get_parameter('medium_turn_speed').value)
+        self.sharp_turn_speed = float(self.get_parameter('sharp_turn_speed').value)
         self.slow_speed = float(self.get_parameter('slow_speed').value)
         self.cross_speed = float(self.get_parameter('cross_speed').value)
+        self.center_stable_sec = max(0.0, float(self.get_parameter('center_stable_sec').value))
+        self.center_stable_frames = max(1, int(self.get_parameter('center_stable_frames').value))
         self.kp = float(self.get_parameter('kp').value)
         self.ki = float(self.get_parameter('ki').value)
         self.kd = float(self.get_parameter('kd').value)
+        self.kd_return = max(self.kd, float(self.get_parameter('kd_return').value))
+        self.return_brake_sec = max(0.05, float(self.get_parameter('return_brake_sec').value))
+        self.follow_max_wz = max(0.10, float(self.get_parameter('follow_max_angular_z').value))
         self.vis_kp_lat = float(self.get_parameter('vis_kp_lat').value)
         self.vis_kp_hdg = float(self.get_parameter('vis_kp_hdg').value)
         self.vis_ir_weight = max(0.0, min(0.5, float(self.get_parameter('vis_ir_weight').value)))
         self.wz_slew_rate = max(0.3, float(self.get_parameter('wz_slew_rate').value))
+        self.wz_release_rate = max(self.wz_slew_rate, float(self.get_parameter('wz_release_rate').value))
         self.max_wz = float(self.get_parameter('max_angular_z').value)
         self.cross_pass_sec = float(self.get_parameter('cross_pass_sec').value)
+        self.center_gap_bridge_sec = max(0.0, float(self.get_parameter('center_gap_bridge_sec').value))
+        self.edge_memory_sec = max(0.0, float(self.get_parameter('edge_memory_sec').value))
         self.lost_recover_sec = float(self.get_parameter('lost_recover_sec').value)
-        self.lost_recover_wz = float(self.get_parameter('lost_recover_angular_z').value)
+        self.lost_brake_sec = max(0.05, float(self.get_parameter('lost_brake_sec').value))
+        self.lost_pulse_sec = max(0.10, float(self.get_parameter('lost_pulse_sec').value))
+        self.lost_pause_sec = max(0.10, float(self.get_parameter('lost_pause_sec').value))
+        self.lost_recover_wz = min(self.max_wz, abs(float(self.get_parameter('lost_recover_angular_z').value)))
+        self.lost_primary_cycles = max(1, int(self.get_parameter('lost_primary_cycles').value))
+        self.lost_pullback_every = max(0, int(self.get_parameter('lost_pullback_every_cycles').value))
+        self.lost_pullback_sec = max(0.10, float(self.get_parameter('lost_pullback_sec').value))
+        self.lost_pullback_vx = -abs(float(self.get_parameter('lost_pullback_vx').value))
+        self.lost_pullback_wz = min(self.max_wz, abs(float(self.get_parameter('lost_pullback_wz').value)))
+        self.relock_brake_min_sec = max(0.05, float(self.get_parameter('relock_brake_min_sec').value))
+        self.relock_brake_max_sec = max(self.relock_brake_min_sec, float(self.get_parameter('relock_brake_max_sec').value))
+        self.relock_soft_landing_sec = max(0.0, float(self.get_parameter('relock_soft_landing_sec').value))
+        self.relock_soft_speed = max(self.sharp_turn_speed, float(self.get_parameter('relock_soft_speed').value))
         self.enable_watchdog = bool(self.get_parameter('enable_watchdog').value)
         self.sensor_timeout = float(self.get_parameter('sensor_timeout_sec').value)
         self.marker_stop_dist = float(self.get_parameter('marker_stop_dist_m').value)
@@ -173,8 +223,36 @@ class MissionFsmNode(Node):
         self._last_nav_rx = 0.0
 
         self._last_err = 0.0
+        self._cached_d_err = 0.0
+        self._d_err_is_return = False
+        self._d_err_ts = 0.0
+        self._last_ir_seq = -1
+        self._last_exit_seq = -1
         self._err_integral = 0.0
-        self._last_dir = 1.0  # 丢线回正记忆方向
+        self._last_dir = 1.0  # 最近有效偏出方向（-1: 线偏左, +1: 线偏右）
+        self._prev_valid_side = 0.0  # 上一有效帧线位置（+左 / -右，与 wz 同号）
+        self._ir_exit_score = 0.0  # 平滑后的黑线偏向与消失趋势得分（+左 / -右）
+        self._ir_exit_dir = 0  # +1=左转找线, -1=右转找线, 0=居中未知
+        self._edge_dir = 0  # 当前是否压外侧/直角位型（+1=左外侧, -1=右外侧, 0=非外侧）
+        self._edge_streak = 0
+        self._last_edge_dir = 0
+        self._last_edge_ts = 0.0
+        self._center_stable_since = 0.0
+        self._center_stable_frames_seen = 0
+        self._last_center_seq = -1
+        self._pre_center_dir = 0  # 刚进入单帧 0110 前的黑线侧向（+1 左 / -1 右），用于识别穿中线过冲丢线
+        self._recover_dir = -1.0  # 丢线锁存主回寻角速度方向（+1: 左转, -1: 右转）
+        self._recover_phase = 0  # 0=未进入/中缝桥接, 1=主方向步进回寻, 2=反方向兜底回寻
+        self._recover_step = 'BRAKE'  # BRAKE / PULSE / PAUSE / PULLBACK
+        self._recover_step_since = 0.0
+        self._recover_cycles = 0
+        self._recover_did_pullback_at = 0
+        self._relock_active = False
+        self._relock_since = 0.0
+        self._relock_entry_seq = -1
+        self._relock_soft_until = 0.0
+        self._lost_is_center_gap = False
+        self._lost_entry_err = 0.0
         self._prev_cmd_wz = 0.0  # 转向角速度斜率限幅状态（防甩头漂移）
 
         self.disinfect_done = 0
@@ -206,7 +284,8 @@ class MissionFsmNode(Node):
         self.timer = self.create_timer(self.dt, self._tick)
 
         mode_hint = '实车 RRC 消息已启用' if HAS_RRC_MSGS else '离线模式（无 ros_robot_controller_msgs）'
-        self.get_logger().info(f'mission_fsm_node 已启动 | init={self.state} | {mode_hint}')
+        track_src = '视觉+红外融合' if self.use_vision_lane else '纯4路红外(合规模式)'
+        self.get_logger().info(f'mission_fsm_node 已启动 | init={self.state} | 循迹源={track_src} | {mode_hint}')
 
     def _on_ir(self, msg: String) -> None:
         data = loads_json(msg.data)
@@ -237,6 +316,40 @@ class MissionFsmNode(Node):
         msg.data = dumps_json({'mode': mode, 'ts': round(time.time(), 3)})
         self.gimbal_cmd_pub.publish(msg)
 
+    def _reset_follow_state(self) -> None:
+        """统一复位纯红外循迹、出边记忆、丢线步进回寻与重锁状态。"""
+        self._last_err = 0.0
+        self._cached_d_err = 0.0
+        self._d_err_is_return = False
+        self._d_err_ts = 0.0
+        self._last_ir_seq = -1
+        self._last_exit_seq = -1
+        self._err_integral = 0.0
+        self._prev_valid_side = 0.0
+        self._ir_exit_score = 0.0
+        self._ir_exit_dir = 0
+        self._edge_dir = 0
+        self._edge_streak = 0
+        self._last_edge_dir = 0
+        self._last_edge_ts = 0.0
+        self._center_stable_since = 0.0
+        self._center_stable_frames_seen = 0
+        self._last_center_seq = -1
+        self._pre_center_dir = 0
+        self._recover_phase = 0
+        self._recover_step = 'BRAKE'
+        self._recover_step_since = 0.0
+        self._recover_cycles = 0
+        self._recover_did_pullback_at = 0
+        self._relock_active = False
+        self._relock_since = 0.0
+        self._relock_entry_seq = -1
+        self._relock_soft_until = 0.0
+        self._lost_since = 0.0
+        self._lost_is_center_gap = False
+        self._lost_entry_err = 0.0
+        self._prev_cmd_wz = 0.0
+
     def _on_cmd(self, msg: String) -> None:
         data = loads_json(msg.data)
         cmd = str(data.get('cmd', '')).upper()
@@ -249,10 +362,7 @@ class MissionFsmNode(Node):
         elif cmd in (CMD_ESTOP_CLEAR, 'CANCEL_ESTOP'):
             self._estop_latched = False
             self.fault_reason = ''
-            self._last_err = 0.0
-            self._err_integral = 0.0
-            self._prev_cmd_wz = 0.0
-            self._lost_since = 0.0
+            self._reset_follow_state()
             self._obs_stop_since = 0.0
             self._manual_vel = (0.0, 0.0, 0.0)
             self._nav_vel = (0.0, 0.0, 0.0)
@@ -264,16 +374,16 @@ class MissionFsmNode(Node):
         elif cmd == CMD_START:
             if not self._estop_latched and self.state in (STATE_IDLE, STATE_FINISHED, STATE_MANUAL):
                 self.fault_reason = ''
-                self._last_err = 0.0
-                self._err_integral = 0.0
-                self._prev_cmd_wz = 0.0
-                self._lost_since = 0.0
+                self._reset_follow_state()
                 self._obs_stop_since = 0.0
                 self._manual_vel = (0.0, 0.0, 0.0)
-                # 巡线与抬头严格互斥：启动巡线自动令云台低头至 LINE 模式
-                self._request_gimbal_mode('LINE')
+                if self.use_vision_lane:
+                    # 仅在启用视觉辅助巡线时自动低头云台；纯红外模式下不干涉云台角度
+                    self._request_gimbal_mode('LINE')
                 self.state = STATE_LINE_FOLLOW
-                self.get_logger().info('收到 START，切换云台至 LINE 并进入 LINE_FOLLOW')
+                self.get_logger().info(
+                    f'收到 START，进入 LINE_FOLLOW（{"视觉+红外" if self.use_vision_lane else "纯4路红外"}）'
+                )
         elif cmd == CMD_MANUAL_ON:
             if not self._estop_latched:
                 self.fault_reason = ''
@@ -302,10 +412,7 @@ class MissionFsmNode(Node):
             self._estop_latched = False
             self.fault_reason = ''
             self.disinfect_done = 0
-            self._last_err = 0.0
-            self._err_integral = 0.0
-            self._prev_cmd_wz = 0.0
-            self._lost_since = 0.0
+            self._reset_follow_state()
             self._cross_until = 0.0
             self._disinfect_until = 0.0
             self._cooldown_until = 0.0
@@ -384,22 +491,245 @@ class MissionFsmNode(Node):
         twist.angular.z = float(wz)
         self.cmd_vel_pub.publish(twist)
 
-    def _slew_limit_wz(self, target_wz: float) -> float:
-        """转向角速度斜率限幅，消除瞬间反向扭矩导致的麦轮甩头与侧滑漂移。"""
-        max_step = self.wz_slew_rate * self.dt
-        delta = max(-max_step, min(max_step, target_wz - self._prev_cmd_wz))
-        self._prev_cmd_wz = max(-self.max_wz, min(self.max_wz, self._prev_cmd_wz + delta))
+    def _slew_limit_wz(
+        self,
+        target_wz: float,
+        bypass: bool = False,
+        max_limit: float = 0.0,
+        apply_edge_guard: bool = False,
+    ) -> float:
+        """不对称转向斜率限幅 + 出边防反打保护（参考 final_task.py send() 逻辑）：
+        - 丢线回寻/重锁刹车（bypass=True）直接下发目标角速度，无滞后；
+        - 正常跟线增大转向时柔和爬坡，回正/跨中线换向时立即撤掉旧方向防惯性甩飞；
+        - 确认压外侧边时绝不允许保留上一帧反方向角速度。
+        """
+        lim = max_limit if max_limit > 0.0 else self.max_wz
+        target_wz = max(-lim, min(lim, float(target_wz)))
+        if bypass:
+            self._prev_cmd_wz = target_wz
+            return self._prev_cmd_wz
+
+        prev = self._prev_cmd_wz
+        # 1. 回中（target=0）或跨中线换向（异号）：先立刻清零旧方向，不再拖延 150~250ms
+        if abs(target_wz) < 1e-4:
+            self._prev_cmd_wz = 0.0
+            return 0.0
+        if prev * target_wz < 0.0:
+            prev = 0.0
+
+        # 2. 不对称斜率：收舵快释，加弯柔和
+        rate = self.wz_release_rate if abs(target_wz) < abs(prev) else self.wz_slew_rate
+        max_step = rate * self.dt
+        delta = max(-max_step, min(max_step, target_wz - prev))
+        wz = max(-lim, min(lim, prev + delta))
+
+        # 3. 出边防反打（参考 final_task.py: self.edge_dir * cmd.steer < 0 -> 归零）
+        if apply_edge_guard and self._edge_dir != 0 and (self._edge_dir * wz) < 0.0:
+            wz = 0.0
+
+        self._prev_cmd_wz = wz
         return self._prev_cmd_wz
 
-    def _compute_pid_wz(self, err: float) -> float:
-        """PID 差速转向计算：err 左负右正 -> wz 正为左转、负为右转。"""
-        d_err = err - self._last_err
-        self._last_err = err
-        self._err_integral = max(-2.0, min(2.0, self._err_integral + err * self.dt))
-        if abs(err) > 0.05:
+    def _update_ir_exit_dir(self, ir_bits: str, err: float, raw_seq: int, now: float) -> None:
+        """参考 final_task.py _update_vision_exit_dir：用 4 路红外位型维护平滑消失方向与出边记忆。
+
+        符号约定：+1 = 黑线在左（需左转 wz > 0），-1 = 黑线在右（需右转 wz < 0）。
+        """
+        if ir_bits in ('0000', '1111'):
+            return
+        if raw_seq >= 0 and raw_seq == self._last_exit_seq:
+            return
+        if raw_seq >= 0:
+            self._last_exit_seq = raw_seq
+
+        side = -float(err)  # err 左负右正 -> side 左正右负（与 wz 同号）
+        d_side = max(-0.8, min(0.8, side - self._prev_valid_side))
+        self._prev_valid_side = side
+
+        if ir_bits in ('1000', '1100', '1110'):
+            edge = 1
+        elif ir_bits in ('0001', '0011', '0111'):
+            edge = -1
+        else:
+            edge = 0
+
+        if edge == 0 or edge != self._edge_dir:
+            self._edge_streak = 0
+        if edge != 0:
+            self._edge_streak += 1
+            self._last_edge_dir = edge
+            self._last_edge_ts = now
+        self._edge_dir = edge
+
+        raw_score = max(-1.5, min(1.5, side + 0.35 * d_side))
+        self._ir_exit_score = 0.35 * self._ir_exit_score + 0.65 * raw_score
+        if edge != 0:
+            self._ir_exit_dir = edge
+        elif abs(raw_score) >= 0.25:
+            self._ir_exit_dir = 1 if raw_score > 0.0 else -1
+        elif abs(self._ir_exit_score) >= 0.20:
+            self._ir_exit_dir = 1 if self._ir_exit_score > 0.0 else -1
+        elif ir_bits == '0110':
+            self._ir_exit_score *= 0.5
+
+    def _infer_ir_recover_dir(self, last_valid_err: float) -> float:
+        """参考 final_task.py _infer_dir：按优先级锁存丢线回寻方向（+1 左转 / -1 右转）。"""
+        if self._ir_exit_dir != 0:
+            return float(self._ir_exit_dir)
+        if self._last_edge_dir != 0:
+            return float(self._last_edge_dir)
+        if abs(last_valid_err) >= 0.20:
+            return 1.0 if last_valid_err < 0.0 else -1.0
+        return -self._last_dir
+
+    def _update_center_stability(self, err: float, raw_seq: int, now: float) -> None:
+        """追踪连续 L1/R1 双亮（0110）新硬件帧数，杜绝单帧斜穿中线误提速或误判中缝桥接。"""
+        if abs(err) <= 0.10:
+            if self._center_stable_since <= 0.0:
+                self._center_stable_since = now
+                self._center_stable_frames_seen = 1
+                self._last_center_seq = raw_seq
+            elif raw_seq < 0 or raw_seq != self._last_center_seq:
+                self._center_stable_frames_seen += 1
+                if raw_seq >= 0:
+                    self._last_center_seq = raw_seq
+            if self._center_stable_frames_seen >= self.center_stable_frames:
+                self._pre_center_dir = 0
+        else:
+            self._center_stable_since = 0.0
+            self._center_stable_frames_seen = 0
+            self._last_center_seq = -1
+            self._pre_center_dir = 1 if err < 0.0 else -1
+
+    def _compute_pid_wz(
+        self,
+        err: float,
+        raw_seq: int = -1,
+        now: float = 0.0,
+        max_limit: float = 0.0,
+    ) -> float:
+        """纯 4 路红外不对称阻尼 PID 差速转向：
+        - 仅在新硬件样本到达时更新微分项，消除 20Hz 阶跃毛刺；
+        - 向外偏离（|err| 变大）用小 kd 辅助快起手拉回 0110；
+        - 向中线收敛（|err| 变小且同侧，含回到 0110）用强 kd_return 并在 return_brake_sec 内限时输出回正阻尼，
+          刹住 4Hz 周期与电机惯性，防止斜穿 0110 左右画龙。
+
+        err 左负右正 -> wz 正为左转、负为右转。
+        """
+        if now <= 0.0:
+            now = time.time()
+        if raw_seq < 0 or raw_seq != self._last_ir_seq:
+            prev_err = self._last_err
+            self._cached_d_err = err - prev_err
+            self._d_err_is_return = (abs(err) < abs(prev_err) - 1e-6) and ((err * prev_err) >= 0.0)
+            self._d_err_ts = now
+            self._last_err = err
+            if raw_seq >= 0:
+                self._last_ir_seq = raw_seq
+        self._err_integral = max(-1.5, min(1.5, self._err_integral + err * self.dt))
+        if abs(err) >= 0.25:
             self._last_dir = -1.0 if err < 0.0 else 1.0
-        wz = -(self.kp * err + self.ki * self._err_integral + self.kd * d_err)
-        return max(-self.max_wz, min(self.max_wz, wz))
+
+        if self._d_err_is_return:
+            d_term = self.kd_return * self._cached_d_err if (now - self._d_err_ts) <= self.return_brake_sec else 0.0
+        else:
+            d_term = self.kd * self._cached_d_err
+
+        wz = -(self.kp * err + self.ki * self._err_integral + d_term)
+        lim = max_limit if max_limit > 0.0 else self.follow_max_wz
+        return max(-lim, min(lim, wz))
+
+    def _compute_ir_piecewise_vx(self, err: float, now: float) -> float:
+        """按 4 路红外偏差分段调速：必须连续确认多帧 0110 才提满巡航速，小偏/中偏/急弯分档稳速。"""
+        aerr = abs(err)
+        if aerr <= 0.10:
+            is_center_confirmed = (
+                self._center_stable_since > 0.0
+                and self._center_stable_frames_seen >= self.center_stable_frames
+                and (now - self._center_stable_since) >= self.center_stable_sec
+            )
+            if is_center_confirmed:
+                vx = self.cruise_speed
+            else:
+                # 刚回到 0110 的第 1 帧保持低过渡速，专心把车身回正锁住再提速
+                vx = min(self.cruise_speed, self.center_transition_speed)
+        else:
+            if aerr <= 0.50:
+                vx = min(self.cruise_speed, self.mild_turn_speed)
+            elif aerr <= 0.80:
+                vx = min(self.mild_turn_speed, self.medium_turn_speed)
+            else:
+                vx = self.sharp_turn_speed
+
+        if now < self._relock_soft_until:
+            vx = min(vx, self.relock_soft_speed)
+        return vx
+
+    def _compute_lost_recovery_cmd(self, now: float) -> tuple:
+        """参考 final_task.py 揉库丢线状态机改造的麦轮 4Hz 纯红外步进回寻函数：
+        - Phase 0（中缝短桥接）：仅在平稳直行且近期未压出边时短时低速前探（对标 MAP_NAV 极短盲推）；
+        - Phase 1（主方向步进回寻）：BRAKE 卸惯性 -> 破静摩擦 PULSE 转动 -> PAUSE 停轮等 4Hz 红外帧，
+          并按周期穿插 MICRO_PULLBACK 微退回拉（吸收 K-turn KT_REV 精髓，专治冲过 90° 直角弯顶点）；
+        - Phase 2（反方向步进兜底）：主方向扫满 lost_primary_cycles（>95°）仍未找回时，反方向同节奏兜底。
+        """
+        lost_elapsed = max(0.0, now - self._lost_since)
+
+        # Phase 0：中缝极短桥接（严禁在出边/急弯状态下触发）
+        if self._recover_phase == 0:
+            if self._lost_is_center_gap and lost_elapsed < self.center_gap_bridge_sec:
+                vx_b = min(self.slow_speed, max(self.sharp_turn_speed, 0.07))
+                return vx_b, 0.0, False
+            self._recover_phase = 1
+            self._recover_step = 'BRAKE'
+            self._recover_step_since = now
+            self._recover_cycles = 0
+            self._recover_did_pullback_at = 0
+
+        # Phase 1 / Phase 2：步进状态机推进（始终 bypass 慢斜率，保证瞬时破静摩擦与瞬时刹停）
+        step_elapsed = max(0.0, now - self._recover_step_since)
+        if self._recover_step == 'BRAKE':
+            if step_elapsed >= self.lost_brake_sec:
+                self._recover_step = 'PULSE'
+                self._recover_step_since = now
+        elif self._recover_step == 'PULSE':
+            if step_elapsed >= self.lost_pulse_sec:
+                self._recover_cycles += 1
+                self._recover_step = 'PAUSE'
+                self._recover_step_since = now
+        elif self._recover_step == 'PULLBACK':
+            if step_elapsed >= self.lost_pullback_sec:
+                self._recover_step = 'PAUSE'
+                self._recover_step_since = now
+        elif self._recover_step == 'PAUSE':
+            if step_elapsed >= self.lost_pause_sec:
+                if self._recover_phase == 1 and self._recover_cycles >= self.lost_primary_cycles:
+                    # 主方向已扫满 >95° 仍未找回，切换 Phase 2 反方向兜底
+                    self._recover_phase = 2
+                    self._recover_cycles = 0
+                    self._recover_did_pullback_at = 0
+                    self._recover_step = 'PULSE'
+                    self._recover_step_since = now
+                elif (
+                    self._recover_phase == 1
+                    and self.lost_pullback_every > 0
+                    and self._recover_cycles > 0
+                    and (self._recover_cycles % self.lost_pullback_every == 0)
+                    and self._recover_did_pullback_at != self._recover_cycles
+                ):
+                    # 每扫若干步穿插一次微退回拉，把车头红外探头拉回直角弯黑线上方
+                    self._recover_did_pullback_at = self._recover_cycles
+                    self._recover_step = 'PULLBACK'
+                    self._recover_step_since = now
+                else:
+                    self._recover_step = 'PULSE'
+                    self._recover_step_since = now
+
+        search_dir = self._recover_dir if self._recover_phase == 1 else -self._recover_dir
+        if self._recover_step in ('BRAKE', 'PAUSE'):
+            return 0.0, 0.0, True
+        if self._recover_step == 'PULLBACK':
+            return self.lost_pullback_vx, search_dir * self.lost_pullback_wz, True
+        return 0.0, search_dir * self.lost_recover_wz, True
 
     def _trigger_fault(self, reason: str) -> None:
         self.fault_reason = reason
@@ -422,14 +752,21 @@ class MissionFsmNode(Node):
 
         err = float(self.ir_data.get('err', 0.0))
         ir_bits = str(self.ir_data.get('bits', '0110'))
+        ir_raw_seq = int(self.ir_data.get('raw_seq', -1))
+        ir_last_valid_err = float(self.ir_data.get('last_valid_err', self._last_err))
         is_cross = bool(self.ir_data.get('is_cross', False))
         is_lost = bool(self.ir_data.get('is_lost', False))
 
-        # 视觉黑线前馈状态（与云台模式严格互斥）
+        # 视觉黑线前馈状态（仅当 use_vision_lane_in_follow=True 时参与巡线，默认彻底关闭）
         vis_lane_fresh = self._last_vision_lane_rx > 0.0 and (now - self._last_vision_lane_rx) <= self.sensor_timeout
         vis_gimbal_mode = str(self.vision_lane_data.get('gimbal_mode', 'LINE')) if vis_lane_fresh else 'LINE'
         vis_gimbal_ready = bool(self.vision_lane_data.get('gimbal_ready', True)) if vis_lane_fresh else True
-        vis_lane_ok = bool(vis_lane_fresh and vis_gimbal_ready and self.vision_lane_data.get('detected', False))
+        vis_lane_ok = bool(
+            self.use_vision_lane
+            and vis_lane_fresh
+            and vis_gimbal_ready
+            and self.vision_lane_data.get('detected', False)
+        )
         vis_err_m = float(self.vision_lane_data.get('lookahead_err_m', 0.0)) if vis_lane_ok else 0.0
         vis_heading_rad = math.radians(float(self.vision_lane_data.get('heading_deg', 0.0))) if vis_lane_ok else 0.0
         vis_curve = str(self.vision_lane_data.get('curve_type', 'NONE')) if vis_lane_ok else 'NONE'
@@ -508,25 +845,100 @@ class MissionFsmNode(Node):
                 self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
                 return
 
-            # 云台与巡线严格互斥：若云台处于抬头 SCAN 模式或正在转动未稳定，暂停前进巡线
-            if vis_lane_fresh and (vis_gimbal_mode != 'LINE' or not vis_gimbal_ready):
+            # 云台与巡线互斥仅在启用视觉辅助巡线时生效；纯红外模式下云台可自由保持平视 SCAN
+            if self.use_vision_lane and vis_lane_fresh and (vis_gimbal_mode != 'LINE' or not vis_gimbal_ready):
                 self._set_led('YELLOW')
                 self._publish_cmd_vel(0.0, 0.0, 0.0)
                 self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
                 return
 
-            # 丢线超时监测（视觉与红外同时丢线才计时，进入 P1 前先短时记忆回正）
+            # 丢线超时监测 + 重锁刹稳（RELOCK）管理（参考 final_task.py）
             both_lost = is_lost and (not vis_lane_ok)
+            if not both_lost and not is_cross:
+                self._update_ir_exit_dir(ir_bits, err, ir_raw_seq, now)
+                self._update_center_stability(err, ir_raw_seq, now)
+
             if both_lost:
+                self._relock_active = False
                 if self._lost_since <= 0.0:
                     self._lost_since = now
+                    self._lost_entry_err = ir_last_valid_err
+                    was_stably_centered = (
+                        self._center_stable_since > 0.0
+                        and self._center_stable_frames_seen >= self.center_stable_frames
+                    )
+                    is_cross_center_overshoot = (
+                        self._center_stable_frames_seen == 1 and self._pre_center_dir != 0
+                    )
+                    recent_edge = (self._edge_dir != 0) or (
+                        self._last_edge_ts > 0.0 and (now - self._last_edge_ts) <= self.edge_memory_sec
+                    )
+                    low_turn = abs(self._prev_cmd_wz) <= 0.14
+                    # 严格复刻 final_task.py 原则：仅在连续稳居中线（>=2帧 0110）且无近期出边/大转向时允许中缝直行桥接
+                    self._lost_is_center_gap = (
+                        was_stably_centered
+                        and (not recent_edge)
+                        and low_turn
+                        and (abs(ir_last_valid_err) <= 0.15)
+                        and (self.center_gap_bridge_sec > 0.0)
+                    )
+                    if is_cross_center_overshoot:
+                        # 仅扫过 1 帧 0110 就 0000：说明转向惯性已冲穿中线到另一侧，需反方向拉回黑线
+                        self._recover_dir = float(-self._pre_center_dir)
+                    else:
+                        self._recover_dir = self._infer_ir_recover_dir(ir_last_valid_err)
+                    self._recover_phase = 0 if self._lost_is_center_gap else 1
+                    self._recover_step = 'BRAKE'
+                    self._recover_step_since = now
+                    self._recover_cycles = 0
+                    self._recover_did_pullback_at = 0
+                self._center_stable_since = 0.0
+                self._center_stable_frames_seen = 0
+                self._last_center_seq = -1
                 if (now - self._lost_since) >= self.lost_recover_sec:
                     self._trigger_fault('LINE_LOST_TIMEOUT')
                     self._publish_cmd_vel(0.0, 0.0, 0.0)
                     self._publish_state(0.0, 0.0, 0.0, err, ir_bits, ev_dist, ev_type, now)
                     return
             else:
-                self._lost_since = 0.0
+                if self._lost_since > 0.0:
+                    if self._recover_phase >= 1:
+                        # 经过原地回寻/微退后重新踩到黑线：先进入 RELOCK 刹停卸惯性并等 1 帧新红外确认
+                        if not self._relock_active:
+                            self._relock_active = True
+                            self._relock_since = now
+                            self._relock_entry_seq = ir_raw_seq
+                            self._recover_step = 'BRAKE'
+                            self._recover_step_since = now
+                            self._prev_cmd_wz = 0.0
+                            self._cached_d_err = 0.0
+                            self._d_err_is_return = False
+                            self._d_err_ts = 0.0
+                            self._err_integral = 0.0
+                            self._last_err = err
+                            self._last_ir_seq = ir_raw_seq
+                        else:
+                            relock_elapsed = now - self._relock_since
+                            got_fresh = (ir_raw_seq >= 0 and ir_raw_seq != self._relock_entry_seq)
+                            if (relock_elapsed >= self.relock_brake_min_sec and got_fresh) or (
+                                relock_elapsed >= self.relock_brake_max_sec
+                            ):
+                                # 重锁确认完成：清零丢线计时并开启短时柔和着陆窗口
+                                self._relock_active = False
+                                self._lost_since = 0.0
+                                self._lost_is_center_gap = False
+                                self._recover_phase = 0
+                                self._recover_cycles = 0
+                                self._recover_did_pullback_at = 0
+                                self._relock_soft_until = now + self.relock_soft_landing_sec
+                                self._center_stable_since = 0.0
+                                self._center_stable_frames_seen = 0
+                                self._last_center_seq = -1
+                    else:
+                        # 仅短暂经过 Phase 0 中缝桥接就找回线，无需停轮重锁
+                        self._lost_since = 0.0
+                        self._lost_is_center_gap = False
+                        self._recover_phase = 0
 
             # P2 触发：校核到消杀立牌且不在冷却期（当前默认关闭，待确定目标判定规则后启用）
             if (
@@ -580,60 +992,87 @@ class MissionFsmNode(Node):
                 vx = self.slow_speed
                 if vis_lane_ok:
                     wz_raw = max(
-                        -self.max_wz,
-                        min(self.max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
+                        -self.follow_max_wz,
+                        min(self.follow_max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
                     )
+                    wz = self._slew_limit_wz(wz_raw, max_limit=self.follow_max_wz)
                 else:
-                    wz_raw = self._compute_pid_wz(err)
-                wz = self._slew_limit_wz(wz_raw)
+                    wz_raw = self._compute_pid_wz(err, ir_raw_seq, now, max_limit=self.follow_max_wz)
+                    wz = self._slew_limit_wz(wz_raw, max_limit=self.follow_max_wz, apply_edge_guard=True)
 
-            # P4：正常循迹（视觉前馈为主 85% + 4 路红外轻度对齐 15%） / 路口直行 / 短时丢线回正
+            # P4：正常循迹（默认纯 4 路红外 PID + 分段调速）/ 路口直行 / 丢线步进回寻与重锁刹稳
             elif is_cross or now < self._cross_until:
                 self._obs_stop_since = 0.0
+                self._relock_active = False
+                self._lost_since = 0.0
+                self._lost_is_center_gap = False
+                self._recover_phase = 0
+                self._center_stable_since = 0.0
+                self._center_stable_frames_seen = 0
+                self._last_center_seq = -1
+                self._pre_center_dir = 0
                 if is_cross:
                     self._cross_until = now + self.cross_pass_sec
                 self.state = STATE_CROSS_PASS
                 self._set_led('GREEN')
                 vx = self.cross_speed
-                wz = self._slew_limit_wz(0.0)
+                wz = self._slew_limit_wz(0.0, bypass=True)
             elif both_lost:
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('YELLOW')
+                vx, wz_rec, bypass_slew = self._compute_lost_recovery_cmd(now)
+                wz = self._slew_limit_wz(wz_rec, bypass=bypass_slew, max_limit=self.max_wz)
+            elif self._relock_active:
+                # RELOCK 重锁刹稳阶段：立即归零停车卸掉旋转惯性，等待新帧红外确认再恢复前行
+                self._obs_stop_since = 0.0
+                self.state = STATE_LINE_FOLLOW
+                self._set_led('YELLOW')
                 vx = 0.0
-                wz = self._slew_limit_wz(-self._last_dir * self.lost_recover_wz)
+                wz = self._slew_limit_wz(0.0, bypass=True)
             else:
                 self._obs_stop_since = 0.0
                 self.state = STATE_LINE_FOLLOW
                 self._set_led('GREEN')
                 if vis_lane_ok:
-                    # 柔和视觉 Pure Pursuit + 航向角前馈（匹配实车 ~2x 实际转向增益，防甩头漂移）
+                    # 仅当 use_vision_lane_in_follow=True 时启用的视觉+红外融合分支（保留不删除）
                     wz_vis = max(
-                        -self.max_wz,
-                        min(self.max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
+                        -self.follow_max_wz,
+                        min(self.follow_max_wz, self.vis_kp_lat * vis_err_m + self.vis_kp_hdg * vis_heading_rad),
                     )
                     if abs(vis_err_m) > 0.025:
                         self._last_dir = -1.0 if vis_err_m > 0.0 else 1.0
                     if not is_lost and self.vis_ir_weight > 0.0:
-                        wz_ir = self._compute_pid_wz(err)
+                        wz_ir = self._compute_pid_wz(err, ir_raw_seq, now, max_limit=self.follow_max_wz)
                         wz_raw = (1.0 - self.vis_ir_weight) * wz_vis + self.vis_ir_weight * wz_ir
                     else:
                         wz_raw = wz_vis
-                    wz = self._slew_limit_wz(wz_raw)
+                    wz = self._slew_limit_wz(wz_raw, max_limit=self.follow_max_wz)
                     if vis_curve in ('LEFT_90', 'RIGHT_90'):
                         base_vx = self.slow_speed
                     elif vis_curve in ('LEFT_CURVE', 'RIGHT_CURVE'):
                         base_vx = max(self.slow_speed, self.cruise_speed * 0.72)
                     else:
                         base_vx = self.cruise_speed
-                    # 转向越急线速度越柔和，避免弯道麦轮侧滑甩尾
-                    turn_ratio = abs(wz) / max(0.1, self.max_wz)
+                    turn_ratio = abs(wz) / max(0.1, self.follow_max_wz)
                     vx = max(self.slow_speed, base_vx * (1.0 - 0.55 * turn_ratio))
                 else:
-                    # 视觉暂不可用时平滑退化为 4 路红外 PID 兜底
-                    wz = self._slew_limit_wz(self._compute_pid_wz(err))
-                    turn_ratio = abs(wz) / max(0.1, self.max_wz)
-                    vx = max(self.slow_speed, self.cruise_speed * (1.0 - 0.50 * turn_ratio))
+                    # 纯 4 路红外循迹：不对称回正阻尼 PID + 限时中线回正刹车脉冲 + 多帧中线确认分段调速
+                    wz_pid = self._compute_pid_wz(err, ir_raw_seq, now, max_limit=self.follow_max_wz)
+                    if now < self._relock_soft_until:
+                        wz_pid *= 0.75
+                    is_center_brake = (
+                        (abs(err) <= 0.10)
+                        and self._d_err_is_return
+                        and ((now - self._d_err_ts) <= self.return_brake_sec)
+                    )
+                    wz = self._slew_limit_wz(
+                        wz_pid,
+                        bypass=is_center_brake,
+                        max_limit=self.follow_max_wz,
+                        apply_edge_guard=not is_center_brake,
+                    )
+                    vx = self._compute_ir_piecewise_vx(err, now)
 
         if self.state not in (STATE_LINE_FOLLOW, STATE_OBS_SLOW, STATE_CROSS_PASS):
             self._prev_cmd_wz = 0.0
