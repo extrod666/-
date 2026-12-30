@@ -32,6 +32,7 @@ from sensor_msgs.msg import Image, Imu
 from std_msgs.msg import String, UInt8
 
 from disinfect_car.topics import (
+    CMD_DISINFECT_ONCE,
     CMD_ESTOP,
     CMD_ESTOP_CLEAR,
     CMD_MANUAL_OFF,
@@ -72,7 +73,7 @@ except ImportError:
 
 VALID_FSM_CMDS = {
     CMD_START, CMD_ESTOP, CMD_ESTOP_CLEAR, 'CANCEL_ESTOP',
-    CMD_RESET, CMD_MANUAL_ON, CMD_MANUAL_OFF,
+    CMD_RESET, CMD_MANUAL_ON, CMD_MANUAL_OFF, CMD_DISINFECT_ONCE,
 }
 
 LOG_CSV_FIELDS = [
@@ -182,6 +183,19 @@ INDEX_HTML = """<!DOCTYPE html>
   .legend { display:flex; flex-wrap:wrap; gap:10px; font-size:12px; color:var(--muted); margin-top:8px; }
   .lg-item { display:inline-flex; align-items:center; gap:5px; }
   .lg-sw { width:12px; height:12px; border-radius:3px; display:inline-block; }
+  .zone-panel { margin-top:10px; padding:10px 12px; background:#0b1220; border:1px solid var(--border); border-radius:10px; }
+  .zone-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
+  .zone-title { font-size:13px; font-weight:700; color:#38bdf8; }
+  .zone-list { display:flex; flex-wrap:wrap; gap:8px; }
+  .zone-chip { display:flex; align-items:center; gap:8px; padding:7px 10px; border-radius:8px;
+               background:#1e293b; border:1px solid #334155; font-size:12px; }
+  .zone-chip.nav-active { border-color:#22c55e; box-shadow:0 0 0 1px #22c55e; }
+  .zone-dot { width:10px; height:10px; border-radius:50%; flex-shrink:0; border:1px solid #fff; }
+  .zone-info { display:flex; flex-direction:column; line-height:1.3; }
+  .zone-coord { color:var(--muted); font-family:ui-monospace,monospace; font-size:11px; }
+  .b-goto { background:#7c3aed; padding:6px 10px; font-size:12px; }
+  .b-goto.running { background:#16a34a; }
+  .b-del { background:#475569; padding:5px 7px; font-size:11px; }
 </style>
 </head>
 <body>
@@ -200,6 +214,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <div class="map-toolbar">
         <div class="btns" style="margin:0">
           <button id="pickGoalBtn" class="b-pick" onclick="togglePickGoal()">🎯 标记目标点</button>
+          <button id="pickZoneBtn" class="b-nav" onclick="togglePickZone()">📍 标记消杀区</button>
           <button onclick="zoomMap(1.25)">+ 放大</button>
           <button onclick="zoomMap(0.8)">- 缩小</button>
           <button onclick="resetView()">居中重置</button>
@@ -223,10 +238,23 @@ INDEX_HTML = """<!DOCTYPE html>
         <span class="lg-item"><span class="lg-sw" style="background:#0f172a;border:2px solid #06b6d4"></span>融合黑线轨道</span>
         <span class="lg-item"><span class="lg-sw" style="background:#34d399;border-radius:50%"></span>当前帧视觉黑线</span>
         <span class="lg-item"><span class="lg-sw" style="background:#fb923c"></span>丢线预警点</span>
-        <span class="lg-item"><span class="lg-sw" style="background:#38bdf8;border-radius:50%"></span>待消杀点</span>
-        <span class="lg-item"><span class="lg-sw" style="background:#22c55e;border-radius:50%"></span>已消杀点</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#ef4444;border-radius:50%"></span>红球消杀区</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#38bdf8;border-radius:50%"></span>蓝球消杀区</span>
+        <span class="lg-item"><span class="lg-sw" style="background:#22c55e;transform:rotate(45deg)"></span>绿球终点区</span>
         <span class="lg-item"><span class="lg-sw" style="background:#22c55e"></span>A*规划路径</span>
         <span class="lg-item"><span class="lg-sw" style="background:#f43f5e;border-radius:50%"></span>导航目标点</span>
+      </div>
+      <div class="zone-panel">
+        <div class="zone-head">
+          <span class="zone-title">🏥 消杀区域坐标 & 一键直通 (A* 自动避障导航)</span>
+          <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; font-size:12px;">
+            <label style="color:#e2e8f0; cursor:pointer;"><input type="checkbox" id="autoDisinfectChk" checked /> 到达后自动红灯模拟消杀 (3s)</label>
+            <button class="b-estop" style="padding:5px 10px; font-size:12px;" onclick="sendNav('STOP')">⏹ 停止直通</button>
+          </div>
+        </div>
+        <div id="zoneButtons" class="zone-list">
+          <span class="muted" style="font-size:12px;">暂未标记消杀区域：小车巡线识别红/蓝/绿球后将自动在 SLAM 地图上标记坐标并生成直通按钮，也可点击上方“📍 标记消杀区”手动添加。</span>
+        </div>
       </div>
     </div>
 
@@ -462,7 +490,9 @@ let viewCenter = {x: 0, y: 0};
 let dragging = false;
 let dragStart = {x: 0, y: 0};
 let pickGoalMode = false;
+let pickZoneMode = false;
 let latestMap = null;
+let lastZonesSig = '';
 let gridImg = null;
 let gridImgSeq = -1;
 let gridImgLoaded = false;
@@ -492,11 +522,89 @@ async function sendNav(cmd, extra = {}) {
 }
 
 function togglePickGoal() {
+  if (pickZoneMode) togglePickZone();
   pickGoalMode = !pickGoalMode;
   const btn = document.getElementById('pickGoalBtn');
   btn.classList.toggle('active', pickGoalMode);
   btn.textContent = pickGoalMode ? '🎯 请在地图上点击位置...' : '🎯 标记目标点';
   mapCanvas.style.cursor = pickGoalMode ? 'crosshair' : 'grab';
+}
+
+function togglePickZone() {
+  if (pickGoalMode) togglePickGoal();
+  pickZoneMode = !pickZoneMode;
+  const btn = document.getElementById('pickZoneBtn');
+  btn.classList.toggle('active', pickZoneMode);
+  btn.textContent = pickZoneMode ? '📍 请在地图上点击消杀区...' : '📍 标记消杀区';
+  mapCanvas.style.cursor = pickZoneMode ? 'crosshair' : 'grab';
+}
+
+async function addZoneAt(wx, wy) {
+  await fetch('/api/map/cmd', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({cmd: 'ADD_MARKER', x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3)), type: 'DISINFECT', color: 'RED'})
+  }).catch(()=>{});
+}
+
+async function deleteZone(id) {
+  await fetch('/api/map/cmd', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({cmd: 'DELETE_MARKER', id: Number(id)})
+  }).catch(()=>{});
+}
+
+async function gotoZone(id) {
+  if (!latestMap || !latestMap.markers) return;
+  const mk = latestMap.markers.find((m) => Number(m.id) === Number(id));
+  if (!mk) return;
+  const tx = (mk.nav_x !== undefined && mk.nav_x !== null) ? Number(mk.nav_x) : Number(mk.x);
+  const ty = (mk.nav_y !== undefined && mk.nav_y !== null) ? Number(mk.nav_y) : Number(mk.y);
+  const autoChk = document.getElementById('autoDisinfectChk');
+  const autoDis = Boolean(autoChk && autoChk.checked && mk.type !== 'FINISH');
+  await sendNav('GOTO', {
+    x: Number(tx.toFixed(3)),
+    y: Number(ty.toFixed(3)),
+    label: mk.label || `消杀区#${mk.id}`,
+    marker_id: mk.id,
+    color: mk.color || '',
+    auto_disinfect: autoDis,
+  });
+}
+
+const zoneDotCss = {RED:'#ef4444', BLUE:'#38bdf8', GREEN:'#22c55e'};
+const zoneStatusCn = {PENDING:'待消杀', DISINFECTING:'消杀中', DONE:'已消杀'};
+
+function renderZoneButtons(markers, nav) {
+  const box = document.getElementById('zoneButtons');
+  if (!box) return;
+  const activeMid = (nav && nav.active && nav.marker_id !== undefined && nav.marker_id !== null) ? Number(nav.marker_id) : -1;
+  const remDist = (nav && nav.active) ? Number(nav.dist_to_goal_m || 0).toFixed(2) : '';
+  const sig = JSON.stringify({markers: markers || [], activeMid, remDist});
+  if (sig === lastZonesSig) return;
+  lastZonesSig = sig;
+
+  if (!markers || markers.length === 0) {
+    box.innerHTML = '<span class="muted" style="font-size:12px;">暂未标记消杀区域：小车巡线识别红/蓝/绿球后将自动在 SLAM 地图上标记坐标并生成直通按钮，也可点击上方“📍 标记消杀区”手动添加。</span>';
+    return;
+  }
+  box.innerHTML = markers.map((mk) => {
+    const dot = zoneDotCss[(mk.color || '').toUpperCase()] || (mk.type === 'FINISH' ? '#22c55e' : '#38bdf8');
+    const stTxt = mk.type === 'FINISH' ? (mk.status === 'DONE' ? '已完工' : '终点') : (zoneStatusCn[mk.status] || mk.status || '待消杀');
+    const isRunning = Number(mk.id) === activeMid;
+    const navX = (mk.nav_x !== undefined && mk.nav_x !== null) ? Number(mk.nav_x) : Number(mk.x);
+    const navY = (mk.nav_y !== undefined && mk.nav_y !== null) ? Number(mk.nav_y) : Number(mk.y);
+    const label = mk.label || (mk.type === 'FINISH' ? '终点区' : `消杀区#${mk.id}`);
+    const btnTxt = isRunning ? `🧭 导航中 (${remDist}m)` : '🚀 直通';
+    return `<div class="zone-chip ${isRunning ? 'nav-active' : ''}">
+      <span class="zone-dot" style="background:${dot}"></span>
+      <div class="zone-info">
+        <b>${label} <span style="font-weight:400;color:#94a3b8">[${stTxt}]</span></b>
+        <span class="zone-coord">球:(${Number(mk.x).toFixed(2)}, ${Number(mk.y).toFixed(2)}) | 泊:(${navX.toFixed(2)}, ${navY.toFixed(2)})</span>
+      </div>
+      <button class="b-goto ${isRunning ? 'running' : ''}" onclick="gotoZone(${mk.id})">${btnTxt}</button>
+      <button class="b-del" title="删除该标记" onclick="deleteZone(${mk.id})">×</button>
+    </div>`;
+  }).join('');
 }
 
 async function clearMapTracks() {
@@ -543,14 +651,19 @@ mapCanvas.addEventListener('wheel', (e) => {
   zoomMap(e.deltaY < 0 ? 1.15 : 0.87);
 });
 mapCanvas.addEventListener('pointerdown', (e) => {
-  if (pickGoalMode) {
+  if (pickGoalMode || pickZoneMode) {
     const rect = mapCanvas.getBoundingClientRect();
     const cx = (e.clientX - rect.left) * (mapCanvas.width / rect.width);
     const cy = (e.clientY - rect.top) * (mapCanvas.height / rect.height);
     const wx = viewCenter.x + (cx - mapCanvas.width * 0.5) / mapScale;
     const wy = viewCenter.y - (cy - mapCanvas.height * 0.5) / mapScale;
-    sendNav('SET_GOAL', {x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3))});
-    togglePickGoal();
+    if (pickGoalMode) {
+      sendNav('SET_GOAL', {x: Number(wx.toFixed(3)), y: Number(wy.toFixed(3))});
+      togglePickGoal();
+    } else if (pickZoneMode) {
+      addZoneAt(wx, wy);
+      togglePickZone();
+    }
     return;
   }
   dragging = true;
@@ -756,25 +869,59 @@ function drawMap() {
     ctx.fillRect(px - 2, py - 2, 4, 4);
   }
 
-  // 6) 消杀点 & 终点语义地标
+  // 6) 消杀点 & 终点语义地标（区分红/蓝/绿球颜色 + 停靠泊位虚线 + SLAM 坐标标注）
   const markers = latestMap.markers || [];
   markers.forEach((mk) => {
     const [px, py] = w2c(mk.x, mk.y);
+    const colorU = (mk.color || '').toUpperCase();
+    const fillCol = zoneDotCss[colorU] || (mk.type === 'FINISH' ? '#22c55e' : (mk.status === 'DONE' ? '#22c55e' : '#38bdf8'));
     ctx.save();
+    // 若停靠泊位与球位置不同，画出轻量泊位指示
+    if (mk.nav_x !== undefined && mk.nav_y !== undefined) {
+      const distDock = Math.hypot(mk.nav_x - mk.x, mk.nav_y - mk.y);
+      if (distDock > 0.04) {
+        const [nx, ny] = w2c(mk.nav_x, mk.nav_y);
+        ctx.strokeStyle = 'rgba(226,232,240,0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(nx, ny); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(226,232,240,0.75)';
+        ctx.beginPath(); ctx.arc(nx, ny, 3.2, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+    if (mk.status === 'DISINFECTING') {
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(px, py, 14, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = fillCol;
     if (mk.type === 'FINISH') {
-      ctx.fillStyle = '#c084fc';
       ctx.beginPath();
       ctx.moveTo(px, py - 9); ctx.lineTo(px + 9, py);
       ctx.lineTo(px, py + 9); ctx.lineTo(px - 9, py);
       ctx.closePath(); ctx.fill();
     } else {
-      ctx.fillStyle = mk.status === 'DONE' ? '#22c55e' : '#38bdf8';
-      ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(px, py, 8.5, 0, Math.PI * 2); ctx.fill();
     }
-    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
-    ctx.fillStyle = '#f8fafc'; ctx.font = 'bold 11px sans-serif';
-    const tag = mk.type === 'FINISH' ? '终点' : (mk.status === 'DONE' ? `✓消杀#${mk.id}` : `消杀#${mk.id}`);
-    ctx.fillText(tag, px + 10, py + 4);
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.8; ctx.stroke();
+    if (mk.status === 'DONE') {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('✓', px, py + 0.5);
+    }
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const baseLabel = mk.label || (mk.type === 'FINISH' ? '终点区' : `消杀区#${mk.id}`);
+    const tag = `${mk.status === 'DONE' ? '✓' : ''}${baseLabel} (${Number(mk.x).toFixed(2)},${Number(mk.y).toFixed(2)})`;
+    ctx.font = 'bold 11px sans-serif';
+    const tw = ctx.measureText(tag).width;
+    ctx.fillStyle = 'rgba(15,23,42,0.78)';
+    ctx.fillRect(px + 10, py - 9, tw + 8, 16);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(tag, px + 14, py + 3);
     ctx.restore();
   });
 
@@ -869,6 +1016,7 @@ async function pollMap() {
       const distTxt = nav.goal ? ` | 距目标 ${Number(nav.dist_to_goal_m || 0).toFixed(2)}m` : '';
       document.getElementById('navHint').textContent = `A* 导航 [${nav.status || 'IDLE'}]: ${nav.message}${distTxt}`;
     }
+    renderZoneButtons(data.markers || [], nav);
     drawMap();
   } catch (e) {}
 }
@@ -1345,12 +1493,21 @@ class HostControlNode(Node):
         finally:
             self._slam_restart_lock.release()
 
-    def send_map_cmd(self, cmd: str) -> bool:
-        cmd_u = cmd.strip().upper()
-        if cmd_u not in {'CLEAR', 'RESET_SLAM'}:
+    def send_map_cmd(self, body: Dict[str, Any]) -> bool:
+        cmd_u = str(body.get('cmd', '')).strip().upper()
+        if cmd_u not in {'CLEAR', 'RESET_SLAM', 'ADD_MARKER', 'DELETE_MARKER'}:
             return False
+        payload: Dict[str, Any] = {'cmd': cmd_u, 'ts': round(time.time(), 3)}
+        if cmd_u == 'ADD_MARKER':
+            payload['x'] = float(body.get('x', 0.0))
+            payload['y'] = float(body.get('y', 0.0))
+            payload['type'] = str(body.get('type', 'DISINFECT')).upper()
+            payload['color'] = str(body.get('color', 'RED')).upper()
+            payload['label'] = str(body.get('label', '')).strip()
+        elif cmd_u == 'DELETE_MARKER':
+            payload['id'] = int(body.get('id', -1))
         msg = String()
-        msg.data = dumps_json({'cmd': cmd_u, 'ts': round(time.time(), 3)})
+        msg.data = dumps_json(payload)
         self.map_cmd_pub.publish(msg)
         if cmd_u == 'RESET_SLAM':
             threading.Thread(target=self._restart_slam_async, daemon=True).start()
@@ -1358,12 +1515,20 @@ class HostControlNode(Node):
 
     def send_nav_cmd(self, body: Dict[str, Any]) -> bool:
         cmd_u = str(body.get('cmd', '')).strip().upper()
-        if cmd_u not in {'SET_GOAL', 'START', 'STOP', 'CLEAR'}:
+        if cmd_u not in {'SET_GOAL', 'GOTO', 'START', 'STOP', 'CLEAR'}:
             return False
         payload: Dict[str, Any] = {'cmd': cmd_u, 'ts': round(time.time(), 3)}
-        if cmd_u == 'SET_GOAL':
+        if cmd_u in {'SET_GOAL', 'GOTO'}:
             payload['x'] = float(body.get('x', 0.0))
             payload['y'] = float(body.get('y', 0.0))
+            if 'label' in body:
+                payload['label'] = str(body.get('label', '')).strip()
+            if 'marker_id' in body and body.get('marker_id') is not None:
+                payload['marker_id'] = int(body['marker_id'])
+            if 'color' in body:
+                payload['color'] = str(body.get('color', '')).upper()
+            if 'auto_disinfect' in body:
+                payload['auto_disinfect'] = bool(body.get('auto_disinfect', False))
         msg = String()
         msg.data = dumps_json(payload)
         self.nav_cmd_pub.publish(msg)
@@ -1484,7 +1649,7 @@ class HostControlNode(Node):
                         self._send_json(400, {'ok': False, 'error': 'invalid gimbal cmd'})
                 elif path == '/api/map/cmd':
                     cmd = str(body.get('cmd', ''))
-                    if node_ref.send_map_cmd(cmd):
+                    if node_ref.send_map_cmd(body):
                         self._send_json(200, {'ok': True, 'cmd': cmd.upper()})
                     else:
                         self._send_json(400, {'ok': False, 'error': f'invalid map cmd: {cmd}'})

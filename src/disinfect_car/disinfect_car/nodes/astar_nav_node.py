@@ -31,8 +31,13 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from disinfect_car.topics import (
+    CMD_DISINFECT_ONCE,
+    CMD_ESTOP,
+    CMD_MANUAL_ON,
     CMD_NAV_START,
     CMD_NAV_STOP,
+    CMD_RESET,
+    CMD_START,
     TOPIC_FSM_CMD,
     TOPIC_LIDAR_STATE,
     TOPIC_NAV_CMD,
@@ -81,10 +86,10 @@ class AStarNavNode(Node):
         self.declare_parameter('occ_threshold', 50)
         self.declare_parameter('allow_unknown', True)
         self.declare_parameter('lookahead_dist_m', 0.22)
-        self.declare_parameter('goal_tolerance_m', 0.12)
+        self.declare_parameter('goal_tolerance_m', 0.14)
         self.declare_parameter('max_linear_x', 0.18)
         self.declare_parameter('max_angular_z', 0.85)
-        self.declare_parameter('replan_interval_sec', 2.0)
+        self.declare_parameter('replan_interval_sec', 1.5)
         self.declare_parameter('control_rate_hz', 10.0)
 
         self.map_topic = str(self.get_parameter('map_topic').value)
@@ -114,6 +119,10 @@ class AStarNavNode(Node):
 
         # 导航状态
         self._goal: Optional[Tuple[float, float]] = None
+        self._goal_label: str = ''
+        self._goal_marker_id: Optional[int] = None
+        self._goal_color: str = ''
+        self._auto_disinfect: bool = False
         self._path: List[Tuple[float, float]] = []
         self._nav_active = False
         self._status = 'IDLE'  # IDLE / GOAL_SET / NAVIGATING / ARRIVED / NO_PATH / STOPPED
@@ -128,6 +137,7 @@ class AStarNavNode(Node):
         )
         self.create_subscription(OccupancyGrid, self.map_topic, self._on_map, map_qos)
         self.create_subscription(String, TOPIC_NAV_CMD, self._on_nav_cmd, 10)
+        self.create_subscription(String, TOPIC_FSM_CMD, self._on_fsm_cmd, 10)
         self.create_subscription(String, TOPIC_LIDAR_STATE, self._on_lidar, 10)
 
         self.nav_state_pub = self.create_publisher(String, TOPIC_NAV_STATE, 10)
@@ -144,6 +154,18 @@ class AStarNavNode(Node):
         data = loads_json(msg.data)
         if data:
             self._lidar_front_d = float(data.get('front_min_dist_m', 9.99))
+
+    def _on_fsm_cmd(self, msg: String) -> None:
+        """若收到急停/切回循迹/手动/复位等指令，立即停止后台 A* 导航，避免并发干扰。"""
+        data = loads_json(msg.data)
+        if not data:
+            return
+        cmd = str(data.get('cmd', '')).upper()
+        if self._nav_active and cmd in (CMD_ESTOP, CMD_RESET, CMD_START, CMD_MANUAL_ON):
+            self._nav_active = False
+            self._status = 'STOPPED'
+            self._message = f'已因 {cmd} 暂停导航'
+            self._publish_nav_vel(False, 0.0, 0.0)
 
     def _on_map(self, msg: OccupancyGrid) -> None:
         w = int(msg.info.width)
@@ -230,8 +252,8 @@ class AStarNavNode(Node):
 
         sg = self._world_to_grid(start_xy[0], start_xy[1])
         gg = self._world_to_grid(goal_xy[0], goal_xy[1])
-        start_cell = self._find_nearest_free(sg[0], sg[1], max_r=6)
-        goal_cell = self._find_nearest_free(gg[0], gg[1], max_r=6)
+        start_cell = self._find_nearest_free(sg[0], sg[1], max_r=10)
+        goal_cell = self._find_nearest_free(gg[0], gg[1], max_r=10)
         if start_cell is None or goal_cell is None:
             return []
         if start_cell == goal_cell:
@@ -310,9 +332,12 @@ class AStarNavNode(Node):
         world_pts.append((round(goal_xy[0], 3), round(goal_xy[1], 3)))
         return world_pts
 
-    def _send_fsm_cmd(self, cmd: str) -> None:
+    def _send_fsm_cmd(self, cmd: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        payload: Dict[str, Any] = {'cmd': cmd, 'ts': round(time.time(), 3)}
+        if extra:
+            payload.update(extra)
         msg = String()
-        msg.data = dumps_json({'cmd': cmd, 'ts': round(time.time(), 3)})
+        msg.data = dumps_json(payload)
         self.fsm_cmd_pub.publish(msg)
 
     def _publish_nav_vel(self, active: bool, vx: float, wz: float) -> None:
@@ -337,22 +362,59 @@ class AStarNavNode(Node):
             gx = float(data.get('x', 0.0))
             gy = float(data.get('y', 0.0))
             self._goal = (round(gx, 3), round(gy, 3))
+            self._goal_label = str(data.get('label', '')).strip()
+            self._goal_marker_id = data.get('marker_id', None)
+            self._goal_color = str(data.get('color', '')).upper()
+            self._auto_disinfect = bool(data.get('auto_disinfect', False))
             self._nav_active = False
             self._publish_nav_vel(False, 0.0, 0.0)
+            tag = f'{self._goal_label} ({gx:.2f}, {gy:.2f})' if self._goal_label else f'({gx:.2f}, {gy:.2f})'
             if tf_ok:
                 self._path = self._plan_astar((x, y), self._goal)
                 self._last_replan_ts = time.time()
                 if self._path:
                     self._status = 'GOAL_SET'
-                    self._message = f'已标记目标 ({gx:.2f}, {gy:.2f})，A* 路径 {len(self._path)} 点'
+                    self._message = f'已标记目标 {tag}，A* 路径 {len(self._path)} 点'
                 else:
                     self._status = 'NO_PATH'
-                    self._message = f'目标 ({gx:.2f}, {gy:.2f}) 无法规划无碰路径（可能在障碍物内）'
+                    self._message = f'目标 {tag} 无法规划无碰路径（可能在障碍物内）'
             else:
                 self._path = []
                 self._status = 'GOAL_SET'
-                self._message = f'已标记目标 ({gx:.2f}, {gy:.2f})，等待 TF 位姿'
+                self._message = f'已标记目标 {tag}，等待 TF 位姿'
             self.get_logger().info(f'[A*导航] {self._message}')
+
+        elif cmd == 'GOTO':
+            gx = float(data.get('x', 0.0))
+            gy = float(data.get('y', 0.0))
+            self._goal = (round(gx, 3), round(gy, 3))
+            self._goal_label = str(data.get('label', '')).strip()
+            self._goal_marker_id = data.get('marker_id', None)
+            self._goal_color = str(data.get('color', '')).upper()
+            self._auto_disinfect = bool(data.get('auto_disinfect', False))
+            tag = f'{self._goal_label} ({gx:.2f}, {gy:.2f})' if self._goal_label else f'({gx:.2f}, {gy:.2f})'
+            if not tf_ok:
+                self._nav_active = False
+                self._path = []
+                self._status = 'NO_PATH'
+                self._message = f'TF 位姿未就绪，无法直通 {tag}'
+                self._publish_nav_vel(False, 0.0, 0.0)
+                return
+            self._path = self._plan_astar((x, y), self._goal)
+            self._last_replan_ts = time.time()
+            if not self._path:
+                self._nav_active = False
+                self._status = 'NO_PATH'
+                self._message = f'A* 规划失败：{tag} 不可达'
+                self._publish_nav_vel(False, 0.0, 0.0)
+                self.get_logger().warn(f'[A*导航] {self._message}')
+                return
+            self._nav_active = True
+            self._status = 'NAVIGATING'
+            act_hint = '（到达后自动消杀）' if self._auto_disinfect else ''
+            self._message = f'正在直通 {tag}{act_hint}'
+            self._send_fsm_cmd(CMD_NAV_START)
+            self.get_logger().info(f'[A*导航] 一键直通 -> {tag} | auto_disinfect={self._auto_disinfect}')
 
         elif cmd == 'START':
             if self._goal is None:
@@ -372,9 +434,10 @@ class AStarNavNode(Node):
                 return
             self._nav_active = True
             self._status = 'NAVIGATING'
-            self._message = f'正在沿 A* 路径前往 ({self._goal[0]:.2f}, {self._goal[1]:.2f})'
+            tag = f'{self._goal_label} ({self._goal[0]:.2f}, {self._goal[1]:.2f})' if self._goal_label else f'({self._goal[0]:.2f}, {self._goal[1]:.2f})'
+            self._message = f'正在沿 A* 路径前往 {tag}'
             self._send_fsm_cmd(CMD_NAV_START)
-            self.get_logger().info(f'[A*导航] 启动导航 -> {self._goal}')
+            self.get_logger().info(f'[A*导航] 启动导航 -> {tag}')
 
         elif cmd == 'STOP':
             self._nav_active = False
@@ -386,6 +449,10 @@ class AStarNavNode(Node):
         elif cmd == 'CLEAR':
             self._nav_active = False
             self._goal = None
+            self._goal_label = ''
+            self._goal_marker_id = None
+            self._goal_color = ''
+            self._auto_disinfect = False
             self._path = []
             self._status = 'IDLE'
             self._message = '已清除目标点与路径'
@@ -452,8 +519,9 @@ class AStarNavNode(Node):
                 self._publish_nav_vel(False, 0.0, 0.0)
                 self._send_fsm_cmd(CMD_NAV_STOP)
             else:
-                # 周期性动态重规划（适应 SLAM 新建出的障碍物）
-                if (now - self._last_replan_ts) >= self.replan_interval:
+                # 周期性动态重规划（前方近距阻塞时加速到 0.6s 重规划）
+                eff_replan = 0.6 if self._lidar_front_d < 0.25 else self.replan_interval
+                if (now - self._last_replan_ts) >= eff_replan:
                     new_path = self._plan_astar((x, y), self._goal)
                     self._last_replan_ts = now
                     if new_path:
@@ -463,9 +531,17 @@ class AStarNavNode(Node):
                 if arrived:
                     self._nav_active = False
                     self._status = 'ARRIVED'
-                    self._message = f'已到达目标点 ({self._goal[0]:.2f}, {self._goal[1]:.2f})！'
+                    tag = f'{self._goal_label} ({self._goal[0]:.2f}, {self._goal[1]:.2f})' if self._goal_label else f'({self._goal[0]:.2f}, {self._goal[1]:.2f})'
                     self._publish_nav_vel(False, 0.0, 0.0)
-                    self._send_fsm_cmd(CMD_NAV_STOP)
+                    if self._auto_disinfect:
+                        self._message = f'已到达 {tag}，正在执行红灯模拟消杀！'
+                        self._send_fsm_cmd(
+                            CMD_DISINFECT_ONCE,
+                            {'color': self._goal_color or 'ZONE', 'label': self._goal_label},
+                        )
+                    else:
+                        self._message = f'已到达 {tag}！'
+                        self._send_fsm_cmd(CMD_NAV_STOP)
                     self.get_logger().info(f'[A*导航] {self._message}')
                 else:
                     self._publish_nav_vel(True, vx, wz)
@@ -481,6 +557,9 @@ class AStarNavNode(Node):
             'active': self._nav_active,
             'message': self._message,
             'goal': {'x': self._goal[0], 'y': self._goal[1]} if self._goal is not None else None,
+            'goal_label': self._goal_label,
+            'marker_id': self._goal_marker_id,
+            'auto_disinfect': self._auto_disinfect,
             'dist_to_goal_m': dist_rem,
             'path': [[p[0], p[1]] for p in self._path],
             'ts': round(now, 3),

@@ -67,8 +67,8 @@ class PerceptionFusionNode(Node):
         self.declare_parameter('match_half_angle_deg', 12.0)
         self.declare_parameter('obs_slow_dist_m', 0.55)
         self.declare_parameter('obs_stop_dist_m', 0.30)
-        self.declare_parameter('marker_max_dist_m', 0.42)
-        self.declare_parameter('marker_lidar_clear_dist_m', 0.50)
+        self.declare_parameter('marker_max_dist_m', 0.54)
+        self.declare_parameter('marker_lidar_clear_dist_m', 0.45)
         self.declare_parameter('disinfect_ball_colors', ['RED', 'BLUE'])
         self.declare_parameter('finish_ball_colors', ['GREEN'])
         self.declare_parameter('vision_timeout_sec', 0.6)
@@ -244,11 +244,12 @@ class PerceptionFusionNode(Node):
                 else:
                     sector_lidar_d = front_d if math.isfinite(front_d) else 9.99
 
-                # 高度差交叉校核：地面小球低于雷达扫描面，若同方位雷达无近距高障碍（> marker_lidar_clear_dist）则确认是低矮小球；
-                # 若同方位雷达扫到近距高物体（<= marker_lidar_clear_dist 且不比球远），则判定为高大彩色障碍物拒绝误消杀！
+                # 高度差交叉校核：地面小球低于雷达扫描面，若同方位雷达无近距高障碍则确认是低矮小球；
+                # 若同方位雷达扫到与球距离重合的近距高物体（<= marker_lidar_clear_dist 且 <= c_dist + 0.08m），
+                # 则判定为高大彩色障碍物拒绝误消杀（避免把球后方 10~15cm 的墙面/立障误判为球本身）
                 is_tall_box_in_sector = (
                     sector_lidar_d <= self.marker_lidar_clear_dist
-                    and sector_lidar_d <= (c_dist + 0.15)
+                    and sector_lidar_d <= (c_dist + 0.08)
                 )
                 if not is_tall_box_in_sector:
                     event_type = (

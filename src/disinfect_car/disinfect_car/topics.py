@@ -71,6 +71,7 @@ CMD_MANUAL_ON = 'MANUAL_ON'
 CMD_MANUAL_OFF = 'MANUAL_OFF'
 CMD_NAV_START = 'NAV_START'
 CMD_NAV_STOP = 'NAV_STOP'
+CMD_DISINFECT_ONCE = 'DISINFECT_ONCE'
 
 # ---------- 三色 LED RGB 配色（低亮度防干扰摄像头色彩） ----------
 LED_COLOR_MAP: Dict[str, Tuple[int, int, int]] = {

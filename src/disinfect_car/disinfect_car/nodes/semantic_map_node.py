@@ -32,6 +32,8 @@ from disinfect_car.topics import (
     EVENT_DISINFECT_TARGET,
     EVENT_FINISH_TARGET,
     STATE_DISINFECTING,
+    STATE_FAULT_STOP,
+    STATE_FINISHED,
     TOPIC_FSM_STATE,
     TOPIC_FUSION_EVENT,
     TOPIC_IR_LINE_STATE,
@@ -103,8 +105,8 @@ class SemanticMapNode(Node):
         self.declare_parameter('ir_lateral_scale_m', 0.035)
         self.declare_parameter('track_min_step_m', 0.025)
         self.declare_parameter('max_track_points', 1200)
-        self.declare_parameter('marker_merge_dist_m', 0.35)
-        self.declare_parameter('enable_marker_mapping', False)
+        self.declare_parameter('marker_merge_dist_m', 0.50)
+        self.declare_parameter('enable_marker_mapping', True)
         self.declare_parameter('scan_downsample_step', 2)
         self.declare_parameter('publish_rate_hz', 4.0)
         # 全局道路层 SLAM 精细化参数（以视觉为主、红外辅助对齐；去孤岛、骨架细化、毛刺剪枝、路口保真）
@@ -164,6 +166,7 @@ class SemanticMapNode(Node):
         self._ir_ts: float = 0.0
         self._fsm_data: Dict[str, Any] = {}
         self._fusion_data: Dict[str, Any] = {}
+        self._fusion_ts: float = 0.0
         self._nav_data: Dict[str, Any] = {}
 
         # 语义历史缓存
@@ -172,6 +175,7 @@ class SemanticMapNode(Node):
         self._markers: List[Dict[str, Any]] = []
         self._next_marker_id = 1
         self._prev_fsm_state = ''
+        self._active_disinfect_marker_id: Optional[int] = None
 
         # 视觉 + 红外融合全局黑线置信度栅格（2cm 稀疏世界格 + 独立观测计数 + 红外物理锚点）
         self._lane_cells: Dict[Tuple[int, int], float] = {}
@@ -328,6 +332,7 @@ class SemanticMapNode(Node):
         data = loads_json(msg.data)
         if data:
             self._fusion_data = data
+            self._fusion_ts = time.time()
 
     def _on_fsm(self, msg: String) -> None:
         data = loads_json(msg.data)
@@ -354,7 +359,33 @@ class SemanticMapNode(Node):
             self._vision_lane_live_world.clear()
             self._markers.clear()
             self._next_marker_id = 1
+            self._active_disinfect_marker_id = None
             self.get_logger().info('[综合地图] 已清空历史轨迹、全局黑线层与语义标记')
+        elif cmd == 'ADD_MARKER':
+            mx = float(data.get('x', 0.0))
+            my = float(data.get('y', 0.0))
+            mtype = str(data.get('type', 'DISINFECT')).upper()
+            color = str(data.get('color', 'RED' if mtype == 'DISINFECT' else 'GREEN')).upper()
+            label = str(data.get('label', '')).strip()
+            item = self.add_semantic_marker(
+                mtype=mtype,
+                x=mx,
+                y=my,
+                status='PENDING',
+                color=color,
+                label=label,
+                nav_xy=(mx, my),
+                force_new=True,
+            )
+            self.get_logger().info(f'[综合地图] 手动添加语义地标: {item}')
+        elif cmd == 'DELETE_MARKER':
+            mid = int(data.get('id', -1))
+            before = len(self._markers)
+            self._markers = [m for m in self._markers if int(m.get('id', -1)) != mid]
+            if self._active_disinfect_marker_id == mid:
+                self._active_disinfect_marker_id = None
+            if len(self._markers) != before:
+                self.get_logger().info(f'[综合地图] 已删除语义地标 #{mid}')
         elif cmd == 'RESET_SLAM':
             self._raw_grid = None
             self._grid_msg_info = None
@@ -372,6 +403,7 @@ class SemanticMapNode(Node):
             self._vision_lane_live_world.clear()
             self._markers.clear()
             self._next_marker_id = 1
+            self._active_disinfect_marker_id = None
             self.get_logger().info('[综合地图] 已清空 SLAM 栅格缓存与全局黑线层，等待重新建图')
 
     def _lookup_pose(
@@ -589,34 +621,217 @@ class SemanticMapNode(Node):
         self._lane_dirty = False
         return self._cached_lane_topology
 
+    @staticmethod
+    def _default_marker_label(mid: int, mtype: str, color: str) -> str:
+        cname_map = {'RED': '红球', 'BLUE': '蓝球', 'GREEN': '绿球'}
+        cn = cname_map.get(color.upper(), '')
+        if mtype == 'FINISH':
+            return f'终点区({cn})' if cn else '终点区'
+        return f'消杀区#{mid}({cn})' if cn else f'消杀区#{mid}'
+
     def add_semantic_marker(
-        self, mtype: str, x: float, y: float, status: str = 'PENDING'
+        self,
+        mtype: str,
+        x: float,
+        y: float,
+        status: str = 'PENDING',
+        color: str = '',
+        label: str = '',
+        nav_xy: Optional[Tuple[float, float]] = None,
+        lock_nav: bool = False,
+        force_new: bool = False,
     ) -> Dict[str, Any]:
-        """预留语义地标写入接口（待老师确认消杀点/终点判定规则后调用）。"""
-        for m in self._markers:
-            if m['type'] == mtype and math.hypot(x - m['x'], y - m['y']) <= self.marker_merge_dist:
-                m['x'] = round(0.7 * m['x'] + 0.3 * x, 3)
-                m['y'] = round(0.7 * m['y'] + 0.3 * y, 3)
+        """写入或平滑融合 SLAM 语义地标（同时记录球体世界坐标与无碰停靠导航坐标）。"""
+        mtype_u = str(mtype).upper()
+        color_u = str(color).upper()
+        nx = round(float(nav_xy[0]) if nav_xy is not None else float(x), 3)
+        ny = round(float(nav_xy[1]) if nav_xy is not None else float(y), 3)
+
+        if not force_new:
+            best_m: Optional[Dict[str, Any]] = None
+            best_d = float('inf')
+            for m in self._markers:
+                if m.get('type') != mtype_u:
+                    continue
+                d = math.hypot(x - float(m['x']), y - float(m['y']))
+                m_color = str(m.get('color', '')).upper()
+                # 同色或在同类型无色情况下用完整融合半径；异色球仅极近距(<0.18m)才合并，避免红/蓝球误合并
+                merge_r = self.marker_merge_dist
+                if color_u and m_color and color_u != m_color:
+                    merge_r = min(0.18, self.marker_merge_dist)
+                if d <= merge_r and d < best_d:
+                    best_d = d
+                    best_m = m
+
+            if best_m is not None:
+                best_m['x'] = round(0.70 * float(best_m['x']) + 0.30 * float(x), 3)
+                best_m['y'] = round(0.70 * float(best_m['y']) + 0.30 * float(y), 3)
+                if color_u and not best_m.get('color'):
+                    best_m['color'] = color_u
+                    best_m['label'] = label or self._default_marker_label(
+                        int(best_m['id']), mtype_u, color_u
+                    )
+                if lock_nav:
+                    best_m['nav_x'] = nx
+                    best_m['nav_y'] = ny
+                    best_m['nav_locked'] = True
+                elif not best_m.get('nav_locked', False) and nav_xy is not None:
+                    best_m['nav_x'] = round(0.70 * float(best_m.get('nav_x', nx)) + 0.30 * nx, 3)
+                    best_m['nav_y'] = round(0.70 * float(best_m.get('nav_y', ny)) + 0.30 * ny, 3)
                 if status == 'DONE':
-                    m['status'] = 'DONE'
-                return m
-        item = {
-            'id': self._next_marker_id,
-            'type': mtype,
-            'x': round(x, 3),
-            'y': round(y, 3),
+                    best_m['status'] = 'DONE'
+                elif status == 'DISINFECTING' and best_m.get('status') != 'DONE':
+                    best_m['status'] = 'DISINFECTING'
+                best_m['obs_count'] = int(best_m.get('obs_count', 1)) + 1
+                best_m['ts'] = round(time.time(), 3)
+                return best_m
+
+        mid = self._next_marker_id
+        self._next_marker_id += 1
+        item: Dict[str, Any] = {
+            'id': mid,
+            'type': mtype_u,
+            'color': color_u,
+            'label': label or self._default_marker_label(mid, mtype_u, color_u),
+            'x': round(float(x), 3),
+            'y': round(float(y), 3),
+            'nav_x': nx,
+            'nav_y': ny,
+            'nav_locked': bool(lock_nav),
             'status': status,
+            'obs_count': 1,
+            'ts': round(time.time(), 3),
         }
         self._markers.append(item)
-        self._next_marker_id += 1
+        self.get_logger().info(
+            f"[综合地图] 新增语义地标 {item['label']} @ ({item['x']:.2f}, {item['y']:.2f}) | 停靠位=({item['nav_x']:.2f}, {item['nav_y']:.2f})"
+        )
         return item
 
-    def _update_markers(self, x: float, y: float, yaw: float) -> None:
-        """语义地标判定钩子（当前默认关闭，保留接口待后续接入具体识别规则）。"""
+    def _find_nearest_marker(
+        self, x: float, y: float, mtype: str, color: str = '', max_dist: float = 0.85
+    ) -> Optional[Dict[str, Any]]:
+        color_u = color.upper()
+        best: Optional[Dict[str, Any]] = None
+        best_score = float('inf')
+        for m in self._markers:
+            if m.get('type') != mtype:
+                continue
+            d = math.hypot(x - float(m['x']), y - float(m['y']))
+            if d > max_dist:
+                continue
+            m_color = str(m.get('color', '')).upper()
+            # 同色优先
+            penalty = 0.0 if (not color_u or not m_color or color_u == m_color) else 0.35
+            if (d + penalty) < best_score:
+                best_score = d + penalty
+                best = m
+        return best
+
+    def _update_markers(self, x: float, y: float, yaw: float, now: float) -> None:
+        """将视觉+雷达校核确认的红/蓝消杀区与绿球终点自动投影并标注到 SLAM 地图。"""
         if not self.enable_marker_mapping:
             return
-        # TODO: 确认消杀目标形式（墙面标记 / 彩色小球 / 符号牌）后在此调用 self.add_semantic_marker(...)
-        return
+
+        fsm_state = str(self._fsm_data.get('state', ''))
+        fsm_color = str(self._fsm_data.get('target_color', '')).upper()
+
+        # 1) 实时融合事件发现即标（过滤过远或未校核目标）
+        if self._fusion_data and (now - self._fusion_ts) <= 0.8:
+            ev_type = str(self._fusion_data.get('event_type', ''))
+            verified = bool(self._fusion_data.get('verified', False))
+            dist_m = float(self._fusion_data.get('dist_m', 9.99))
+            ang_deg = float(self._fusion_data.get('angle_deg', 0.0))
+            ev_color = str(self._fusion_data.get('target_color', '')).upper()
+
+            if verified and ev_type in (EVENT_DISINFECT_TARGET, EVENT_FINISH_TARGET) and 0.05 <= dist_m <= 0.62:
+                mtype = 'DISINFECT' if ev_type == EVENT_DISINFECT_TARGET else 'FINISH'
+                # fusion angle_deg 为“左负右正”，转为标准 REP-103 逆时针角（左正右负）
+                world_ang = yaw - math.radians(ang_deg)
+                bx = x + dist_m * math.cos(world_ang)
+                by = y + dist_m * math.sin(world_ang)
+                # 若正处于实车停靠消杀/完工态，锁定当前车体位姿为无碰停靠点；否则取球前 0.28m 来向位姿
+                in_dock = (
+                    (mtype == 'DISINFECT' and fsm_state == STATE_DISINFECTING)
+                    or (mtype == 'FINISH' and fsm_state == STATE_FINISHED)
+                )
+                if in_dock:
+                    nav_xy = (x, y)
+                else:
+                    dock_d = max(0.0, dist_m - 0.28)
+                    nav_xy = (x + dock_d * math.cos(world_ang), y + dock_d * math.sin(world_ang))
+                init_status = 'DISINFECTING' if (mtype == 'DISINFECT' and fsm_state == STATE_DISINFECTING) else (
+                    'DONE' if (mtype == 'FINISH' and fsm_state == STATE_FINISHED) else 'PENDING'
+                )
+                mk = self.add_semantic_marker(
+                    mtype=mtype,
+                    x=bx,
+                    y=by,
+                    status=init_status,
+                    color=ev_color,
+                    nav_xy=nav_xy,
+                    lock_nav=in_dock,
+                )
+                if mtype == 'DISINFECT' and fsm_state == STATE_DISINFECTING:
+                    self._active_disinfect_marker_id = int(mk['id'])
+
+        # 2) 状态机进入 DISINFECTING：确保必有标记且锁定当前车体停靠点
+        if fsm_state == STATE_DISINFECTING and self._prev_fsm_state != STATE_DISINFECTING:
+            near = self._find_nearest_marker(x, y, 'DISINFECT', color=fsm_color, max_dist=0.85)
+            if near is not None:
+                near['nav_x'] = round(x, 3)
+                near['nav_y'] = round(y, 3)
+                near['nav_locked'] = True
+                if near.get('status') != 'DONE':
+                    near['status'] = 'DISINFECTING'
+                self._active_disinfect_marker_id = int(near['id'])
+            else:
+                # 兜底：若刚完成绕障/恢复后直接进入消杀，在车头正前 0.30m 补建标记
+                bx = x + 0.30 * math.cos(yaw)
+                by = y + 0.30 * math.sin(yaw)
+                mk = self.add_semantic_marker(
+                    mtype='DISINFECT',
+                    x=bx,
+                    y=by,
+                    status='DISINFECTING',
+                    color=fsm_color if fsm_color in ('RED', 'BLUE') else '',
+                    nav_xy=(x, y),
+                    lock_nav=True,
+                )
+                self._active_disinfect_marker_id = int(mk['id'])
+
+        # 3) 状态机离开 DISINFECTING（非故障急停）：将当前消杀点标记为 DONE
+        if self._prev_fsm_state == STATE_DISINFECTING and fsm_state != STATE_DISINFECTING:
+            if fsm_state != STATE_FAULT_STOP and self._active_disinfect_marker_id is not None:
+                for m in self._markers:
+                    if int(m.get('id', -1)) == self._active_disinfect_marker_id:
+                        m['status'] = 'DONE'
+                        m['ts'] = round(now, 3)
+                        break
+            self._active_disinfect_marker_id = None
+
+        # 4) 状态机进入 FINISHED：锁定绿色终点区坐标与停靠位
+        if fsm_state == STATE_FINISHED and self._prev_fsm_state != STATE_FINISHED:
+            near = self._find_nearest_marker(x, y, 'FINISH', color='GREEN', max_dist=0.85)
+            if near is not None:
+                near['nav_x'] = round(x, 3)
+                near['nav_y'] = round(y, 3)
+                near['nav_locked'] = True
+                near['status'] = 'DONE'
+            else:
+                bx = x + 0.30 * math.cos(yaw)
+                by = y + 0.30 * math.sin(yaw)
+                self.add_semantic_marker(
+                    mtype='FINISH',
+                    x=bx,
+                    y=by,
+                    status='DONE',
+                    color='GREEN',
+                    nav_xy=(x, y),
+                    lock_nav=True,
+                )
+
+        self._prev_fsm_state = fsm_state
 
     def _project_scan(self, x: float, y: float, yaw: float, now: float) -> List[List[float]]:
         if self._last_scan is None or (now - self._last_scan_ts) > 1.5:
@@ -643,7 +858,7 @@ class SemanticMapNode(Node):
         if tf_ok:
             self._record_tracks(x, y, yaw, now)
             self._fuse_vision_lane(x, y, yaw, now)
-            self._update_markers(x, y, yaw)
+            self._update_markers(x, y, yaw, now)
         scan_pts = self._project_scan(x, y, yaw, now) if tf_ok else []
         if self._raw_grid is not None:
             self._build_dynamic_grid_and_png(x, y, scan_pts)
@@ -688,6 +903,9 @@ class SemanticMapNode(Node):
                 'active': bool(self._nav_data.get('active', False)),
                 'message': self._nav_data.get('message', ''),
                 'goal': self._nav_data.get('goal', None),
+                'goal_label': self._nav_data.get('goal_label', ''),
+                'marker_id': self._nav_data.get('marker_id', None),
+                'auto_disinfect': bool(self._nav_data.get('auto_disinfect', False)),
                 'dist_to_goal_m': self._nav_data.get('dist_to_goal_m', 0.0),
                 'path': self._nav_data.get('path', []),
             },

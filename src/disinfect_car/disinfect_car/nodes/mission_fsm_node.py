@@ -19,6 +19,7 @@ from rclpy.node import Node
 from std_msgs.msg import String
 
 from disinfect_car.topics import (
+    CMD_DISINFECT_ONCE,
     CMD_ESTOP,
     CMD_ESTOP_CLEAR,
     CMD_MANUAL_OFF,
@@ -118,8 +119,8 @@ class MissionFsmNode(Node):
         self.declare_parameter('relock_soft_speed', 0.072)
         self.declare_parameter('enable_watchdog', True)
         self.declare_parameter('sensor_timeout_sec', 1.0)
-        self.declare_parameter('marker_stop_dist_m', 0.32)
-        self.declare_parameter('marker_approach_dist_m', 0.42)
+        self.declare_parameter('marker_stop_dist_m', 0.42)
+        self.declare_parameter('marker_approach_dist_m', 0.54)
         self.declare_parameter('marker_approach_speed', 0.10)
         self.declare_parameter('disinfect_duration_sec', 3.0)
         self.declare_parameter('disinfect_cooldown_sec', 5.5)
@@ -132,16 +133,19 @@ class MissionFsmNode(Node):
         self.declare_parameter('obs_detour_wait_sec', 1.0)
         self.declare_parameter('obs_detour_min_side_m', 0.35)
         self.declare_parameter('obs_detour_lateral_speed', 0.14)
+        self.declare_parameter('obs_detour_return_lateral_speed', 0.11)
         self.declare_parameter('obs_detour_pass_speed', 0.12)
-        self.declare_parameter('obs_detour_clear_dist_m', 0.52)
-        self.declare_parameter('obs_detour_extra_shift_sec', 0.45)
-        self.declare_parameter('obs_detour_max_shift_sec', 2.0)
-        self.declare_parameter('obs_detour_min_pass_sec', 1.6)
-        self.declare_parameter('obs_detour_max_pass_sec', 3.2)
-        self.declare_parameter('obs_detour_flank_clear_dist_m', 0.48)
-        self.declare_parameter('obs_detour_max_return_sec', 2.6)
-        self.declare_parameter('obs_detour_settle_sec', 0.15)
-        self.declare_parameter('obs_detour_duration_sec', 1.8)
+        self.declare_parameter('obs_detour_clear_dist_m', 0.46)
+        self.declare_parameter('obs_detour_extra_shift_sec', 0.22)
+        self.declare_parameter('obs_detour_max_shift_sec', 1.4)
+        self.declare_parameter('obs_detour_min_pass_sec', 1.3)
+        self.declare_parameter('obs_detour_max_pass_sec', 3.0)
+        self.declare_parameter('obs_detour_flank_clear_dist_m', 0.45)
+        self.declare_parameter('obs_detour_max_return_sec', 2.2)
+        self.declare_parameter('obs_detour_extend_shift_sec', 2.2)
+        self.declare_parameter('obs_detour_search_sec', 2.0)
+        self.declare_parameter('obs_detour_settle_sec', 0.25)
+        self.declare_parameter('obs_detour_duration_sec', 1.6)
         self.declare_parameter('manual_cmd_timeout_sec', 0.6)
         self.declare_parameter('manual_max_linear_x', 0.45)
         self.declare_parameter('manual_max_linear_y', 0.35)
@@ -205,6 +209,7 @@ class MissionFsmNode(Node):
         self.detour_wait_sec = float(self.get_parameter('obs_detour_wait_sec').value)
         self.detour_min_side = float(self.get_parameter('obs_detour_min_side_m').value)
         self.detour_vy = abs(float(self.get_parameter('obs_detour_lateral_speed').value))
+        self.detour_return_vy = max(0.06, abs(float(self.get_parameter('obs_detour_return_lateral_speed').value)))
         self.detour_pass_vx = abs(float(self.get_parameter('obs_detour_pass_speed').value))
         self.detour_clear_dist = float(self.get_parameter('obs_detour_clear_dist_m').value)
         self.detour_extra_shift_sec = max(0.0, float(self.get_parameter('obs_detour_extra_shift_sec').value))
@@ -213,7 +218,9 @@ class MissionFsmNode(Node):
         self.detour_max_pass_sec = max(self.detour_min_pass_sec, float(self.get_parameter('obs_detour_max_pass_sec').value))
         self.detour_flank_clear_dist = float(self.get_parameter('obs_detour_flank_clear_dist_m').value)
         self.detour_max_return_sec = max(0.8, float(self.get_parameter('obs_detour_max_return_sec').value))
-        self.detour_settle_sec = max(0.05, float(self.get_parameter('obs_detour_settle_sec').value))
+        self.detour_extend_shift_sec = max(0.5, float(self.get_parameter('obs_detour_extend_shift_sec').value))
+        self.detour_search_sec = max(0.5, float(self.get_parameter('obs_detour_search_sec').value))
+        self.detour_settle_sec = max(0.10, float(self.get_parameter('obs_detour_settle_sec').value))
         self.detour_dur_sec = float(self.get_parameter('obs_detour_duration_sec').value)
         self.manual_timeout = float(self.get_parameter('manual_cmd_timeout_sec').value)
         self.manual_max_vx = float(self.get_parameter('manual_max_linear_x').value)
@@ -294,13 +301,19 @@ class MissionFsmNode(Node):
         self._obs_stop_since = 0.0
         self._detour_until = 0.0
         self._detour_dir = 1.0  # +1 左移, -1 右移
-        self._detour_stage = ''  # SHIFT_OUT / PASS_OBS / SHIFT_BACK / SETTLE
+        self._detour_stage = ''  # SHIFT_OUT / PASS_OBS / SHIFT_BACK / SHIFT_EXTEND / SEARCH_ARC / SETTLE
         self._detour_stage_since = 0.0
         self._detour_clear_ts = 0.0
         self._detour_shifted_sec = 0.0
         self._detour_flank_clear_since = 0.0
         self._detour_blocked_since = 0.0
+        self._detour_last_vy = 0.0
+        self._detour_settle_pullback_since = 0.0
+        self._detour_found_bits = '0110'
+        self._detour_found_err = 0.0
         self._active_target_color = ''
+        self._disinfect_return_state = STATE_LINE_FOLLOW
+        self._disinfect_count_inc = True
 
         self.cmd_vel_pub = self.create_publisher(Twist, TOPIC_CMD_VEL, 10)
         self.state_pub = self.create_publisher(String, TOPIC_FSM_STATE, 10)
@@ -392,6 +405,10 @@ class MissionFsmNode(Node):
         self._detour_shifted_sec = 0.0
         self._detour_flank_clear_since = 0.0
         self._detour_blocked_since = 0.0
+        self._detour_last_vy = 0.0
+        self._detour_settle_pullback_since = 0.0
+        self._detour_found_bits = '0110'
+        self._detour_found_err = 0.0
 
     def _on_cmd(self, msg: String) -> None:
         data = loads_json(msg.data)
@@ -442,6 +459,9 @@ class MissionFsmNode(Node):
         elif cmd == CMD_NAV_START:
             if not self._estop_latched:
                 self.fault_reason = ''
+                self._reset_follow_state()
+                self._obs_stop_since = 0.0
+                self._manual_vel = (0.0, 0.0, 0.0)
                 self._nav_vel = (0.0, 0.0, 0.0)
                 self._last_nav_rx = time.time()
                 self.state = STATE_AUTO_NAV
@@ -451,6 +471,23 @@ class MissionFsmNode(Node):
                 self._nav_vel = (0.0, 0.0, 0.0)
                 self.state = STATE_IDLE
                 self.get_logger().info('收到 NAV_STOP，结束 A* 导航回到 IDLE')
+        elif cmd == CMD_DISINFECT_ONCE:
+            if not self._estop_latched:
+                self.fault_reason = ''
+                self._reset_follow_state()
+                self._obs_stop_since = 0.0
+                self._manual_vel = (0.0, 0.0, 0.0)
+                self._nav_vel = (0.0, 0.0, 0.0)
+                self._active_target_color = str(data.get('color', data.get('label', 'ZONE')))
+                self._disinfect_return_state = STATE_IDLE
+                self._disinfect_count_inc = False
+                self._disinfect_until = time.time() + self.disinfect_sec
+                self.state = STATE_DISINFECTING
+                self._set_led('RED')
+                self._beep(1000, 0.2, 0.1, 1)
+                self.get_logger().info(
+                    f'收到直通定点消杀指令 DISINFECT_ONCE ({self._active_target_color})，红灯模拟消杀 {self.disinfect_sec}s 后回 IDLE'
+                )
         elif cmd == CMD_RESET:
             self._estop_latched = False
             self.fault_reason = ''
@@ -854,14 +891,21 @@ class MissionFsmNode(Node):
         elif self.state == STATE_DISINFECTING:
             self._set_led('RED')
             if now >= self._disinfect_until:
-                self.disinfect_done += 1
-                self._cooldown_until = now + self.cooldown_sec
-                self.state = STATE_LINE_FOLLOW
-                self._set_led('GREEN')
+                if self._disinfect_count_inc:
+                    self.disinfect_done += 1
+                    self._cooldown_until = now + self.cooldown_sec
+                next_st = self._disinfect_return_state
+                self._disinfect_return_state = STATE_LINE_FOLLOW
+                self._disinfect_count_inc = True
+                self.state = next_st
+                self._set_led('GREEN' if next_st == STATE_LINE_FOLLOW else 'OFF')
                 self._beep(1200, 0.12, 0.08, 1)
-                self.get_logger().info(
-                    f'消杀完成 ({self.disinfect_done}/{self.disinfect_goal})，启动冷却锁 {self.cooldown_sec}s'
-                )
+                if next_st == STATE_LINE_FOLLOW:
+                    self.get_logger().info(
+                        f'消杀完成 ({self.disinfect_done}/{self.disinfect_goal})，启动冷却锁 {self.cooldown_sec}s'
+                    )
+                else:
+                    self.get_logger().info('直通消杀区模拟消杀完成，已安全停车返回 IDLE')
         # ---- P3 进阶：麦轮 4 阶段闭环绕障回线（SHIFT_OUT -> PASS_OBS -> SHIFT_BACK -> SETTLE，全程黄灯） ----
         elif self.state == STATE_OBS_DETOUR:
             if ultra_estop:
@@ -942,47 +986,159 @@ class MissionFsmNode(Node):
                 else:
                     self._detour_blocked_since = 0.0
                     obs_flank_d = flank_right_d if self._detour_dir > 0.0 else flank_left_d
-                    if stage_elapsed >= self.detour_min_pass_sec:
-                        if obs_flank_d >= self.detour_flank_clear_dist:
-                            if self._detour_flank_clear_since <= 0.0:
-                                self._detour_flank_clear_since = now
-                        else:
-                            self._detour_flank_clear_since = 0.0
-                    flank_cleared = (
-                        self._detour_flank_clear_since > 0.0
-                        and (now - self._detour_flank_clear_since) >= 0.25
-                    )
-                    if flank_cleared or stage_elapsed >= self.detour_max_pass_sec:
-                        self._detour_stage = 'SHIFT_BACK'
+                    # 弯道向避让侧弯曲时，车体在越障后半段可能直接迎面踩上黑线：立即闭环刹停锁线，避免越线甩丢
+                    if stage_elapsed >= (0.70 * self.detour_min_pass_sec) and (not is_lost):
+                        self._detour_stage = 'SETTLE'
                         self._detour_stage_since = now
+                        self._detour_last_vy = 0.0
+                        self._detour_settle_pullback_since = 0.0
+                        self._detour_found_bits = ir_bits
+                        self._detour_found_err = err
                         self.get_logger().info(
-                            f'绕障平行越障完成 (t={stage_elapsed:.2f}s, flank={obs_flank_d:.2f}m)，进入 SHIFT_BACK 归线'
+                            f'越障途中直接捕获弯道黑线 (t={stage_elapsed:.2f}s, bits={ir_bits})，立即进入 SETTLE 刹稳'
                         )
                     else:
-                        vx, vy, wz = self.detour_pass_vx, 0.0, 0.0
+                        if stage_elapsed >= self.detour_min_pass_sec:
+                            if obs_flank_d >= self.detour_flank_clear_dist:
+                                if self._detour_flank_clear_since <= 0.0:
+                                    self._detour_flank_clear_since = now
+                            else:
+                                self._detour_flank_clear_since = 0.0
+                        flank_cleared = (
+                            self._detour_flank_clear_since > 0.0
+                            and (now - self._detour_flank_clear_since) >= 0.25
+                        )
+                        if flank_cleared or stage_elapsed >= self.detour_max_pass_sec:
+                            self._detour_stage = 'SHIFT_BACK'
+                            self._detour_stage_since = now
+                            self.get_logger().info(
+                                f'绕障平行越障完成 (t={stage_elapsed:.2f}s, flank={obs_flank_d:.2f}m)，进入 SHIFT_BACK 闭环归线'
+                            )
+                        else:
+                            vx, vy, wz = self.detour_pass_vx, 0.0, 0.0
 
             elif self._detour_stage == 'SHIFT_BACK':
-                return_limit = max(self.detour_max_return_sec, self._detour_shifted_sec + 1.0)
-                if stage_elapsed >= 0.20 and (not is_lost):
+                # 常规闭环回线段：以较稳的 detour_return_vy 横移回原赛道位置，全程踩线即停；
+                # 若走完原本横移距离仍未踩线（典型弯道偏离），自动无缝进入 SHIFT_EXTEND 多走一段继续闭环找线！
+                return_side_d = right_d if self._detour_dir > 0.0 else left_d
+                base_return_sec = max(
+                    0.50,
+                    self._detour_shifted_sec * (self.detour_vy / max(0.05, self.detour_return_vy)),
+                )
+                base_return_sec = min(base_return_sec, self.detour_max_return_sec)
+                if stage_elapsed >= 0.12 and (not is_lost):
                     self._detour_stage = 'SETTLE'
                     self._detour_stage_since = now
-                    self.get_logger().info(f'麦轮归线踩到黑线 (bits={ir_bits})，进入 SETTLE 刹稳恢复巡线')
-                elif stage_elapsed >= return_limit:
+                    self._detour_last_vy = -self._detour_dir * self.detour_return_vy
+                    self._detour_settle_pullback_since = 0.0
+                    self._detour_found_bits = ir_bits
+                    self._detour_found_err = err
+                    self.get_logger().info(
+                        f'麦轮归线踩到黑线 (t={stage_elapsed:.2f}s, bits={ir_bits})，立即刹停进入 SETTLE'
+                    )
+                elif return_side_d < 0.22:
+                    self._detour_stage = 'SEARCH_ARC'
+                    self._detour_stage_since = now
+                    self.get_logger().info(
+                        f'归线侧接近边缘 (side={return_side_d:.2f}m) 暂未遇线，切入 SEARCH_ARC 前探搜线'
+                    )
+                elif stage_elapsed >= base_return_sec:
+                    self._detour_stage = 'SHIFT_EXTEND'
+                    self._detour_stage_since = now
+                    self.get_logger().info(
+                        f'走完原平移距离 ({base_return_sec:.2f}s) 尚未踩线（疑似弯道），进入 SHIFT_EXTEND 延伸多走闭环探线'
+                    )
+                else:
+                    vx, vy, wz = 0.0, -self._detour_dir * self.detour_return_vy, 0.0
+
+            elif self._detour_stage == 'SHIFT_EXTEND':
+                # 弯道延伸多走段：继续闭环横移多走一段距离（默认最多额外 ~24cm），任何时刻识别到黑线立即停车成功！
+                return_side_d = right_d if self._detour_dir > 0.0 else left_d
+                if not is_lost:
+                    self._detour_stage = 'SETTLE'
+                    self._detour_stage_since = now
+                    self._detour_last_vy = -self._detour_dir * self.detour_return_vy
+                    self._detour_settle_pullback_since = 0.0
+                    self._detour_found_bits = ir_bits
+                    self._detour_found_err = err
+                    self.get_logger().info(
+                        f'弯道延伸回线成功识别黑线 (+{stage_elapsed:.2f}s, bits={ir_bits})，立即刹停进入 SETTLE'
+                    )
+                elif return_side_d < 0.22 or stage_elapsed >= self.detour_extend_shift_sec:
+                    self._detour_stage = 'SEARCH_ARC'
+                    self._detour_stage_since = now
+                    self.get_logger().info(
+                        f'延伸横移结束 (t={stage_elapsed:.2f}s, side={return_side_d:.2f}m) 仍未遇线，切入 SEARCH_ARC 前探弧线搜线'
+                    )
+                else:
+                    vx, vy, wz = 0.0, -self._detour_dir * self.detour_return_vy, 0.0
+
+            elif self._detour_stage == 'SEARCH_ARC':
+                # 最终弯道闭环前探搜线段：低速前移并向回线侧微弧转向，全程踩线即停；走满上限仍无线才判回线失败
+                return_side_d = right_d if self._detour_dir > 0.0 else left_d
+                if not is_lost:
+                    self._detour_stage = 'SETTLE'
+                    self._detour_stage_since = now
+                    self._detour_last_vy = -self._detour_dir * 0.03 if return_side_d >= 0.25 else 0.0
+                    self._detour_settle_pullback_since = 0.0
+                    self._detour_found_bits = ir_bits
+                    self._detour_found_err = err
+                    self.get_logger().info(
+                        f'前探弧线搜寻成功捕获黑线 (t={stage_elapsed:.2f}s, bits={ir_bits})，立即刹停进入 SETTLE'
+                    )
+                elif stage_elapsed >= self.detour_search_sec:
                     self._detour_stage = ''
                     self._trigger_fault('DETOUR_LINE_LOST')
+                elif front_d <= (self.obs_stop_dist + 0.05):
+                    # 前方近距有障则安全原地慢旋搜线，不前冲
+                    vx, vy, wz = 0.0, 0.0, -self._detour_dir * 0.35
                 else:
-                    vx, vy, wz = 0.0, -self._detour_dir * self.detour_vy, 0.0
+                    vy_s = -self._detour_dir * 0.03 if return_side_d >= 0.25 else 0.0
+                    vx, vy, wz = 0.08, vy_s, -self._detour_dir * 0.20
 
             else:
-                # SETTLE：短暂刹停卸掉横向惯性，切回绿灯纯红外循迹
-                vx, vy, wz = 0.0, 0.0, 0.0
-                if stage_elapsed >= self.detour_settle_sec:
+                # SETTLE：先刹停卸掉横向惯性并等待 4Hz 新红外确认；若因惯性微滑过细黑线则慢速反向回拉锁线
+                if stage_elapsed < self.detour_settle_sec:
+                    vx, vy, wz = 0.0, 0.0, 0.0
+                    if not is_lost:
+                        self._detour_found_bits = ir_bits
+                        self._detour_found_err = err
+                elif not is_lost:
+                    # 稳稳停在线上：移交纯红外巡线并保留当前线位方向与柔和着陆保护
                     self._detour_stage = ''
                     self._obs_stop_since = 0.0
                     self._reset_follow_state()
+                    self._update_ir_exit_dir(ir_bits, err, ir_raw_seq, now)
+                    self._relock_soft_until = now + self.relock_soft_landing_sec
                     self.state = STATE_LINE_FOLLOW
                     self._set_led('GREEN')
-                    self.get_logger().info('麦轮闭环绕障归线完成，切回绿灯 LINE_FOLLOW 循迹')
+                    self.get_logger().info(f'麦轮闭环绕障归线锁稳 (bits={ir_bits})，切回绿灯 LINE_FOLLOW 循迹')
+                else:
+                    # 刹停后发现惯性刚好滑过了细黑线：极慢反向微拉最多 0.55s 拉回黑线
+                    if self._detour_settle_pullback_since <= 0.0:
+                        self._detour_settle_pullback_since = now
+                    pb_elapsed = now - self._detour_settle_pullback_since
+                    if pb_elapsed < 0.55 and abs(self._detour_last_vy) > 1e-3:
+                        pb_sign = -1.0 if self._detour_last_vy > 0.0 else 1.0
+                        vx, vy, wz = 0.0, pb_sign * 0.07, 0.0
+                    else:
+                        # 兜底：保留记住的黑线偏向移交巡线自带的步进丢线回寻，避免直接红灯锁死
+                        saved_bits = self._detour_found_bits
+                        saved_err = self._detour_found_err
+                        saved_dir = 1.0 if self._detour_last_vy < 0.0 else -1.0
+                        self._detour_stage = ''
+                        self._obs_stop_since = 0.0
+                        self._reset_follow_state()
+                        if saved_bits not in ('0000', '1111'):
+                            self._update_ir_exit_dir(saved_bits, saved_err, -1, now)
+                        else:
+                            self._ir_exit_dir = int(saved_dir)
+                        self._relock_soft_until = now + self.relock_soft_landing_sec
+                        self.state = STATE_LINE_FOLLOW
+                        self._set_led('GREEN')
+                        self.get_logger().info(
+                            f'归线刹稳微滑出线，已保留偏向(bits={saved_bits})移交 LINE_FOLLOW 步进回寻'
+                        )
         else:
             # 超声波近距防撞急停保险（默认 < 10cm 立即 P1 急停防撞）
             if ultra_estop:
@@ -1093,34 +1249,40 @@ class MissionFsmNode(Node):
                         self._lost_is_center_gap = False
                         self._recover_phase = 0
 
-            # P2 触发：视觉+激光高度差校核到近距地面待消杀小球、不在冷却期且未处于丢线原地回寻中
+            # 侧边视场补偿：球偏在赛道旁（|angle| >= 20°）会在更远处移出 68° 水平视场，适当提前 5cm 停稳防漏检
+            ev_angle_deg = abs(float(self.fusion_data.get('angle_deg', 0.0))) if fusion_fresh else 0.0
+            eff_marker_stop_dist = self.marker_stop_dist + (0.05 if ev_angle_deg >= 20.0 else 0.0)
+
+            # P2 触发：视觉+激光高度差校核到近距地面待消杀小球、不在冷却期且未处于丢线原地旋转中
             if (
                 self.enable_marker_disinfect
-                and self._recover_phase == 0
+                and (not both_lost)
                 and ev_verified
                 and ev_type == EVENT_DISINFECT_TARGET
-                and ev_dist <= self.marker_stop_dist
+                and ev_dist <= eff_marker_stop_dist
                 and now >= self._cooldown_until
             ):
                 self._obs_stop_since = 0.0
                 self._reset_follow_state()
                 self._active_target_color = str(self.fusion_data.get('target_color', ''))
+                self._disinfect_return_state = STATE_LINE_FOLLOW
+                self._disinfect_count_inc = True
                 self.state = STATE_DISINFECTING
                 self._disinfect_until = now + self.disinfect_sec
                 self._set_led('RED')
                 self._beep(1000, 0.2, 0.1, 1)
                 self.get_logger().info(
-                    f'到达待消杀区({self._active_target_color or "TARGET"}) dist={ev_dist:.2f}m，红灯停车模拟消杀 {self.disinfect_sec}s'
+                    f'到达待消杀区({self._active_target_color or "TARGET"}) dist={ev_dist:.2f}m ang={ev_angle_deg:.0f}deg，红灯停车模拟消杀 {self.disinfect_sec}s'
                 )
 
-            # P5 触发：消杀点数达标 + 校核到近距绿色终点球（未处于丢线回寻中）
+            # P5 触发：消杀点数达标 + 校核到近距绿色终点球（未处于丢线旋转中）
             elif (
                 self.enable_marker_disinfect
-                and self._recover_phase == 0
+                and (not both_lost)
                 and ev_verified
                 and ev_type == EVENT_FINISH_TARGET
                 and self.disinfect_done >= self.disinfect_goal
-                and ev_dist <= self.marker_stop_dist
+                and ev_dist <= eff_marker_stop_dist
             ):
                 self._obs_stop_since = 0.0
                 self._reset_follow_state()

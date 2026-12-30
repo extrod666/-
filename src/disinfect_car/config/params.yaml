@@ -35,12 +35,13 @@ vision_marker_node:
     cam_pitch_deg: 31.0
     # 地面 ROI 顶部截断比例（裁掉画面顶部 22% 墙面/柜体/远处消防箱，专注近中距地面区域）
     roi_top_ratio: 0.22
-    # 视觉侧最大有效识别距离 (m)，超过该距离的目标直接过滤不输出
-    max_detect_dist_m: 0.45
-    # 是否发布带检测框与距离标注的调试图像
+    # 视觉侧最大有效识别距离 (m)，56cm 覆盖赛道旁 10~15cm 偏移小球同时保持地面俯角与透视过滤
+    max_detect_dist_m: 0.56
+    # 是否发布带检测框与距离标注的调试图像（4Hz 节流，保障主识别链路 25~30 FPS 低延迟）
     publish_debug_image: true
-    # 连续命中确认帧数（4 帧约 0.15~0.2s，滤除瞬时反光与运动拖影）
-    confirm_frames: 4
+    debug_rate_hz: 4.0
+    # 连续命中确认帧数（配合滞回衰减与 ~25FPS，3 帧约 0.12s，兼顾快速响应与抗瞬时反光）
+    confirm_frames: 3
 
 vision_lane_node:
   ros__parameters:
@@ -121,10 +122,10 @@ perception_fusion_node:
     # 普通障碍物减速距离 / 停车距离（米）
     obs_slow_dist_m: 0.55
     obs_stop_dist_m: 0.30
-    # 地面三色消杀球有效识别最大距离 (m)（缩近至 42cm，屏蔽远处消防箱与地面远端倒影）
-    marker_max_dist_m: 0.42
-    # 激光雷达同方位反向校核距离阈值 (m)：小于此值判定为高大立体障碍物而非地面低矮小球
-    marker_lidar_clear_dist_m: 0.50
+    # 地面三色消杀球有效识别最大距离 (m)（54cm 留足赛道旁 10~15cm 侧向视场提前减速窗口）
+    marker_max_dist_m: 0.54
+    # 激光雷达同方位反向校核距离阈值 (m)：同方位且距离与球一致时判定为高大立体障碍物而非地面低矮小球
+    marker_lidar_clear_dist_m: 0.45
     # 三色小球语义分配：红/蓝=待消杀区，绿=达标后终点完工区
     disinfect_ball_colors: ["RED", "BLUE"]
     finish_ball_colors: ["GREEN"]
@@ -192,10 +193,10 @@ mission_fsm_node:
     # 传感器看门狗：运行态下红外或融合数据超时则自动安全停机
     enable_watchdog: true
     sensor_timeout_sec: 1.0
-    # 消杀球 / 终点球停车触发距离阈值 (m)（缩近至 32cm，贴近目标再停车消杀，避免远处误停）
-    marker_stop_dist_m: 0.32
-    # 发现消杀球时的减速靠近距离与速度（32~42cm 短距减速逼近，提高近距稳定性）
-    marker_approach_dist_m: 0.42
+    # 消杀球 / 终点球停车触发距离阈值 (m)（42cm 从车心计≈车头前 30cm，侧边球未出 68° 视场即可稳定停稳）
+    marker_stop_dist_m: 0.42
+    # 发现消杀球时的减速靠近距离与速度（42~54cm 短距减速逼近，提高运动状态识别率）
+    marker_approach_dist_m: 0.54
     marker_approach_speed: 0.10
     # 单点模拟消杀延时 (s) 与消杀后冷却锁定时间 (s)（5.5s 确保彻底驶离当前小球不二次触发）
     disinfect_duration_sec: 3.0
@@ -209,21 +210,24 @@ mission_fsm_node:
     enable_ultrasonic_estop: false
     # 消杀点/终点自动触发开关（已启用：视觉+激光高度差交叉校核地面三色小球）
     enable_marker_disinfect: true
-    # 进阶：麦轮 4 阶段闭环绕障回线开关（true=近距黄灯停等 1s 后自动选空侧平移绕障并踩红外黑线归位）
+    # 进阶：麦轮闭环绕障回线开关（支持直道与弯道延伸多走闭环搜线，踩线即停锁稳）
     enable_obstacle_detour: true
     obs_detour_wait_sec: 1.0
     obs_detour_min_side_m: 0.35
     obs_detour_lateral_speed: 0.14
+    obs_detour_return_lateral_speed: 0.11
     obs_detour_pass_speed: 0.12
-    obs_detour_clear_dist_m: 0.52
-    obs_detour_extra_shift_sec: 0.45
-    obs_detour_max_shift_sec: 2.0
-    obs_detour_min_pass_sec: 1.6
-    obs_detour_max_pass_sec: 3.2
-    obs_detour_flank_clear_dist_m: 0.48
-    obs_detour_max_return_sec: 2.6
-    obs_detour_settle_sec: 0.15
-    obs_detour_duration_sec: 1.8
+    obs_detour_clear_dist_m: 0.46
+    obs_detour_extra_shift_sec: 0.22
+    obs_detour_max_shift_sec: 1.4
+    obs_detour_min_pass_sec: 1.3
+    obs_detour_max_pass_sec: 3.0
+    obs_detour_flank_clear_dist_m: 0.45
+    obs_detour_max_return_sec: 2.2
+    obs_detour_extend_shift_sec: 2.2
+    obs_detour_search_sec: 2.0
+    obs_detour_settle_sec: 0.25
+    obs_detour_duration_sec: 1.6
     # 上位机手动遥控安全参数（超时未收到遥控心跳自动归零停车）
     manual_cmd_timeout_sec: 0.6
     manual_max_linear_x: 0.45
@@ -283,9 +287,9 @@ semantic_map_node:
     ir_lateral_scale_m: 0.035
     track_min_step_m: 0.025
     max_track_points: 1200
-    marker_merge_dist_m: 0.35
-    # 综合地图消杀点/终点自动标注开关（暂置 false，仅保留接口）
-    enable_marker_mapping: false
+    marker_merge_dist_m: 0.50
+    # 综合地图消杀点/终点自动标注开关（开启：自动将视觉+雷达校核的三色球坐标与安全停靠点标注到 SLAM 地图）
+    enable_marker_mapping: true
     scan_downsample_step: 2
     publish_rate_hz: 4.0
     # 全局道路层 SLAM 净化参数（以视觉为主、红外辅助对齐；对称擦除 + 去孤岛 + 骨架细化 + 毛刺剪枝 + 路口保真）
@@ -315,8 +319,8 @@ astar_nav_node:
     allow_unknown: true
     # 前瞻点距离与到达判定半径 (m)
     lookahead_dist_m: 0.22
-    goal_tolerance_m: 0.12
+    goal_tolerance_m: 0.14
     max_linear_x: 0.18
     max_angular_z: 0.85
-    replan_interval_sec: 2.0
+    replan_interval_sec: 1.5
     control_rate_hz: 10.0
